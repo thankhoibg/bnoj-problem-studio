@@ -1,0 +1,2 @@
+"""BNOJ problem generation application."""
+

@@ -1,0 +1,8 @@
+.env
+.streamlit/secrets.toml
+__pycache__/
+*.pyc
+.venv/
+generated/
+# Dữ liệu lịch sử từ phiên bản sau checkpoint được giữ lại để có thể phục hồi.
+data/
