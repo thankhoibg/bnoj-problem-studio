@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,18 +70,32 @@ def python_command(code: str, workdir: Path, name: str) -> list[str]:
 def run_program(
     command: list[str], stdin: str, timeout: float, cwd: Path, args: list[str] | None = None
 ) -> RunResult:
-    start = time.perf_counter()
+    # stdin lấy từ file tạm, KHÔNG qua pipe: trên Windows, subprocess.run(input=...) ghi stdin trước khi
+    # bắt đầu đếm timeout, nên chương trình không đọc hết input lớn sẽ làm treo vô hạn.
+    handle, name = tempfile.mkstemp(prefix="stdin_", suffix=".txt", dir=cwd)
     try:
-        done = subprocess.run(
-            command + (args or []), input=stdin, capture_output=True, text=True,
-            timeout=timeout, cwd=cwd, env=safe_env(), check=False, encoding="utf-8", errors="replace",
-        )
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        return RunResult("tle", out, "", time.perf_counter() - start)
-    seconds = time.perf_counter() - start
+        with os.fdopen(handle, "wb") as file:
+            file.write(stdin.encode("utf-8"))
+        with open(name, "rb") as stdin_file:
+            start = time.perf_counter()
+            try:
+                done = subprocess.run(
+                    command + (args or []), stdin=stdin_file, capture_output=True,
+                    timeout=timeout, cwd=cwd, env=safe_env(), check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                out = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else ""
+                return RunResult("tle", out, "", time.perf_counter() - start)
+            seconds = time.perf_counter() - start
+    finally:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
     status = "ok" if done.returncode == 0 else "re"
-    return RunResult(status, done.stdout, done.stderr[-2000:], seconds, done.returncode)
+    stdout = done.stdout.decode("utf-8", errors="replace")
+    stderr = done.stderr.decode("utf-8", errors="replace")
+    return RunResult(status, stdout, stderr[-2000:], seconds, done.returncode)
 
 
 _FLOAT_RE = re.compile(r"^[+-]?(\d+\.\d*|\.\d+|\d+)([eE][+-]?\d+)?$")

@@ -358,3 +358,17 @@ def test_job_images_keep_pdf_text(tmp_path, monkeypatch):
     storage.init_db()  # chạy lại migration không lỗi
     job_id = storage.create_job("X", "", GenerationOptions(), "m", [ProblemImage(b"\x89PNG", "image/png", "p1", "abc")])
     assert storage.get_job_images(job_id)[0].text == "abc"
+
+
+def test_run_program_timeout_with_unread_large_input(tmp_path):
+    """Hồi quy: trên Windows, subprocess.run(input=...) treo vô hạn khi chương trình không đọc hết
+    stdin lớn; run_program phải dừng đúng hạn."""
+    import time
+
+    from bnoj_app.runner import python_command, run_program
+
+    command = python_command("import time\nwhile True: time.sleep(0.1)\n", tmp_path, "noread")
+    start = time.time()
+    result = run_program(command, "1 " * 5_000_000, 1.0, tmp_path)
+    assert result.status == "tle" and time.time() - start < 15
+    assert not list(tmp_path.glob("stdin_*"))
