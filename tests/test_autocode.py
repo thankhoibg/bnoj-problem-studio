@@ -372,3 +372,29 @@ def test_run_program_timeout_with_unread_large_input(tmp_path):
     result = run_program(command, "1 " * 5_000_000, 1.0, tmp_path)
     assert result.status == "tle" and time.time() - start < 15
     assert not list(tmp_path.glob("stdin_*"))
+
+
+@pytest.mark.skipif(not find_cpp_compiler(), reason="cần g++/clang++")
+def test_fidelity_fixes_statement_samples():
+    from bnoj_app.images import ProblemImage
+    from bnoj_app.runner import extract_samples
+
+    wrong = STATEMENT.replace("```\n42\n```", "```\n41\n```")  # đề viết lại chép sai output
+    assert wrong != STATEMENT
+
+    def llm(system, user, *args, **kwargs):
+        if system == autocode.FIDELITY_SYSTEM:
+            return {"samples": [{"input": "1 2", "output": "3"}, {"input": "40 2", "output": "42"},
+                                {"input": "5 5", "output": "10"}], "discrepancies": []}, {}
+        return fake_llm([])(system, user, *args, **kwargs)
+
+    package = make_package(GOOD_STD).model_copy(update={"statement_markdown": wrong})
+    updated, report, _ = autocode.run_autocode(
+        package, "SUM2", GenerationOptions(test_count=5), "k", "u", "m", llm=llm,
+        images=[ProblemImage(b"\x89PNG\r\n\x1a\n", "image/png", "p1")],
+    )
+    # đề trong gói bài được sửa theo ảnh gốc: output đúng và ví dụ bị thiếu được thêm vào
+    assert extract_samples(updated.statement_markdown) == [("1 2\n", "3\n"), ("40 2\n", "42\n"), ("5 5\n", "10\n")]
+    assert "### **Testcase 3**" in updated.statement_markdown
+    assert any("đã sửa" in issue for issue in report.fidelity_issues)
+    assert report.samples_passed == 3 and not report.repairs  # std đúng, không bị "sửa" nhầm

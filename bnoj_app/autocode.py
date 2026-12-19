@@ -33,8 +33,8 @@ from .deepseek import GenerationError, call_json
 from .images import ProblemImage, image_parts
 from .models import GenerationOptions, ProblemPackage, validate_problem_code
 from .runner import (
-    CompileError, RunResult, compile_cpp, extract_samples, normalize_input, outputs_match,
-    python_command, run_program,
+    CompileError, RunResult, compile_cpp, extract_samples, fix_statement_samples, normalize_input,
+    outputs_match, python_command, run_program,
 )
 
 STRATEGIES = {
@@ -307,6 +307,7 @@ class _Context:
     epsilon: float = 1e-6
     images: list[ProblemImage] = field(default_factory=list)
     brute_tle_size: float = float("inf")  # kích thước input nhỏ nhất mà brute đã quá giờ
+    statement: str = ""  # đề sau khi sửa ví dụ theo ảnh gốc (nếu có)
     _files: Iterator[int] = field(default_factory=itertools.count)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -396,17 +397,23 @@ def _apply_fidelity(ctx: _Context, data: dict[str, Any],
     issues: list[str] = []
     merged = list(samples)
     known = {key(inp): out for inp, out in samples}
+    corrections: dict[str, str] = {}
+    missing: list[tuple[str, str]] = []
     for inp, out in source:
         k = key(inp)
         if k in known:
             if key(known[k]) != key(out):
                 issues.append(f"major [so ví dụ]: input `{k[:80]}` có output `{key(known[k])[:80]}` trong đề viết "
-                              f"lại nhưng `{key(out)[:80]}` trong đề gốc (đã dùng output của đề gốc để kiểm tra)")
+                              f"lại nhưng `{key(out)[:80]}` trong đề gốc (đã sửa trong đề theo đề gốc)")
                 merged = [(i, out) if key(i) == k else (i, o) for i, o in merged]
+                corrections[k] = out
         else:
             issues.append(f"major [so ví dụ]: input `{k[:80]}` của đề gốc không có trong đề viết lại "
-                          "(thiếu hoặc chép sai; đã thêm vào bộ kiểm tra)")
+                          "(thiếu hoặc chép sai; đã sửa: thêm thành Testcase mới trong đề)")
             merged.append((inp, out))
+            missing.append((inp, out))
+    if corrections or missing:
+        ctx.statement = fix_statement_samples(ctx.statement, corrections, missing)
     sample_issue_found = bool(issues)
     for item in data.get("discrepancies") or []:
         if isinstance(item, dict) and str(item.get("detail") or "").strip():
@@ -890,6 +897,7 @@ def run_autocode(
         ctx = _Context(package, options, problem_code, llm, (api_key, base_url, model),
                        Path(temp), report, progress)
         ctx.images = list(images or [])
+        ctx.statement = package.statement_markdown
         try:
             return _pipeline(ctx)
         except (GenerationError, CompileError) as exc:
@@ -1039,6 +1047,7 @@ def _pipeline(ctx: _Context) -> tuple[ProblemPackage, VerificationReport, bytes 
         "validator_code": validator_code.strip(),
         "test_generator_code": generator.strip(),
         "checker_code": ctx.checker_code.strip(),
+        "statement_markdown": ctx.statement or package.statement_markdown,
     })
     tests_zip = _zip_tests(final, ctx.problem_code) if final else None
     return updated, report, tests_zip

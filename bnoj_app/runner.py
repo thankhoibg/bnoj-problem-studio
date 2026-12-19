@@ -125,16 +125,45 @@ def normalize_input(text: str) -> str:
 _FENCE_RE = re.compile(r"```[^\n]*\n(.*?)```", re.S)
 
 
+_SAMPLE_RE = re.compile(
+    r"#+\s*\*\*Input\*\*\s*\n\s*```[^\n]*\n(.*?)```\s*#+\s*\*\*Output\*\*\s*\n\s*```[^\n]*\n(.*?)```",
+    re.S | re.I,
+)
+
+
+def sample_spans(statement: str) -> list[tuple[str, str, int, int]]:
+    """Như extract_samples nhưng kèm vị trí (bắt đầu, kết thúc) của nội dung output trong đề,
+    để sửa đúng chỗ khi output bị chép sai."""
+    example_start = statement.find("## **Example**")
+    offset = max(example_start, 0)
+    spans = []
+    for match in _SAMPLE_RE.finditer(statement, offset):
+        spans.append((normalize_input(match.group(1)), match.group(2).strip() + "\n",
+                      match.start(2), match.end(2)))
+    return spans
+
+
 def extract_samples(statement: str) -> list[tuple[str, str]]:
     """Lấy các cặp (input, output) từ mục Example theo format BNOJ:
     #### **Input** + code fence, rồi #### **Output** + code fence."""
-    samples: list[tuple[str, str]] = []
-    pattern = re.compile(
-        r"#+\s*\*\*Input\*\*\s*\n\s*```[^\n]*\n(.*?)```\s*#+\s*\*\*Output\*\*\s*\n\s*```[^\n]*\n(.*?)```",
-        re.S | re.I,
-    )
-    example_start = statement.find("## **Example**")
-    body = statement[example_start:] if example_start >= 0 else statement
-    for match in pattern.finditer(body):
-        samples.append((normalize_input(match.group(1)), match.group(2).strip() + "\n"))
-    return samples
+    return [(inp, out) for inp, out, _, _ in sample_spans(statement)]
+
+
+def fix_statement_samples(statement: str, corrections: dict[str, str],
+                          missing: list[tuple[str, str]]) -> str:
+    """Thay output của các ví dụ có input (đã chuẩn hóa token) nằm trong `corrections`,
+    và thêm các ví dụ bị thiếu thành Testcase mới ở cuối mục Example."""
+    def key(text: str) -> str:
+        return " ".join(text.split())
+
+    spans = sample_spans(statement)
+    for inp, _, start, end in reversed(spans):  # sửa từ cuối lên để vị trí phía trước không đổi
+        right = corrections.get(key(inp))
+        if right is not None:
+            statement = statement[:start] + right.strip() + "\n" + statement[end:]
+    number = len(spans)
+    for inp, out in missing:
+        number += 1
+        statement = (statement.rstrip() + f"\n\n### **Testcase {number}**\n#### **Input**\n```text\n"
+                     f"{inp.strip()}\n```\n#### **Output**\n```text\n{out.strip()}\n```\n")
+    return statement
