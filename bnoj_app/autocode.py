@@ -182,6 +182,7 @@ Tự giải tay để chắc chắn kết luận đúng. Input phải thỏa m�
 """.strip()
 
 MUTANT_COUNT = 6
+MUTANT_ENOUGH_KILLS = 3  # dừng chạy một mutant khi đã có chừng này test bắt được nó
 
 MUTANT_SYSTEM = COMMON_RULES + f"""
 
@@ -399,17 +400,23 @@ def _apply_fidelity(ctx: _Context, data: dict[str, Any],
         k = key(inp)
         if k in known:
             if key(known[k]) != key(out):
-                issues.append(f"major: ví dụ input `{k[:80]}` có output `{key(known[k])[:80]}` trong đề viết lại "
-                              f"nhưng `{key(out)[:80]}` trong đề gốc (đã dùng output của đề gốc để kiểm tra)")
+                issues.append(f"major [so ví dụ]: input `{k[:80]}` có output `{key(known[k])[:80]}` trong đề viết "
+                              f"lại nhưng `{key(out)[:80]}` trong đề gốc (đã dùng output của đề gốc để kiểm tra)")
                 merged = [(i, out) if key(i) == k else (i, o) for i, o in merged]
         else:
-            issues.append(f"major: ví dụ input `{k[:80]}` của đề gốc không có trong đề viết lại "
+            issues.append(f"major [so ví dụ]: input `{k[:80]}` của đề gốc không có trong đề viết lại "
                           "(thiếu hoặc chép sai; đã thêm vào bộ kiểm tra)")
             merged.append((inp, out))
+    sample_issue_found = bool(issues)
     for item in data.get("discrepancies") or []:
         if isinstance(item, dict) and str(item.get("detail") or "").strip():
+            detail_text = str(item["detail"])[:300]
             severity = "major" if str(item.get("severity")).lower() == "major" else "minor"
-            issues.append(f"{severity}: {str(item['detail'])[:300]}")
+            # Sai khác về ví dụ đã được phép so tự động ở trên ghi nhận: không đếm lại lần nữa.
+            if severity == "major" and sample_issue_found and "ví dụ" in detail_text.lower():
+                severity = "minor"
+                detail_text += " (trùng với phép so ví dụ)"
+            issues.append(f"{severity} [LLM]: {detail_text}")
     report.fidelity_issues = issues
     majors = sum(1 for issue in issues if issue.startswith("major"))
     status = "warn" if majors or not source else "ok"
@@ -672,17 +679,26 @@ def _run_mutants(ctx: _Context, mutants: list[tuple[int, list[str]]], tests: lis
     """Ghi vào test.kills các mutant bị test bắt (WA/RE/TLE) và lưu thời gian chạy để hiệu chỉnh TL."""
     limit = ctx.options.time_limit_ms / 1000
 
+    kill_counts: dict[int, int] = {index: sum(1 for t in ctx.tests if index in t.kills) for index, _ in mutants}
+
     def run_pair(pair: tuple[int, list[str], _Test]) -> None:
         index, command, test = pair
         assert test.std is not None
+        with ctx._lock:
+            if kill_counts[index] >= MUTANT_ENOUGH_KILLS:
+                return  # đủ test bắt mutant này: không tốn thêm thời gian (nhất là mutant chậm)
         timeout = max(2 * limit, 3 * test.std.seconds + 0.5)  # bù nhiễu máy: chỉ tính TLE khi chậm rõ rệt
         result = run_program(command, test.input, timeout, ctx.work)
         correct = result.status == "ok" and ctx.accepts(test.input, test.std.stdout, result.stdout)
         test.mutant_runs[index] = (result.status, result.seconds, correct)
         if not correct:
-            test.kills.add(index)
+            with ctx._lock:
+                test.kills.add(index)
+                kill_counts[index] += 1
 
-    pairs = [(index, command, test) for index, command in mutants for test in tests if _usable(test)]
+    # Test nhỏ trước: mutant thường bị bắt sớm bằng test rẻ, test lớn chỉ chạy khi cần.
+    usable = sorted((t for t in tests if _usable(t)), key=lambda t: len(t.input))
+    pairs = [(index, command, test) for test in usable for index, command in mutants]
     with ThreadPoolExecutor(max_workers=PARALLEL_RUNS) as pool:
         list(pool.map(run_pair, pairs))
 

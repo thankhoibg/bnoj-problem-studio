@@ -535,7 +535,7 @@ else:
                     status_label = {"killed": "✅ bị bắt", "survived": "⚠️ lọt qua", "compile_error": "— lỗi biên dịch"}
                     st.dataframe(
                         [{"Mutant": m["name"], "Kết quả": status_label.get(m["status"], m["status"]),
-                          "Số test bắt (kho)": m["killed_by"], "Bị bắt trong bộ cuối": m["killed_in_final"],
+                          "Số test bắt (dừng khi đủ 3)": m["killed_by"], "Bị bắt trong bộ cuối": m["killed_in_final"],
                           "Lỗi cài vào": m["bug"]} for m in mutants],
                         use_container_width=True, hide_index=True,
                     )
