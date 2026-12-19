@@ -305,6 +305,7 @@ class _Context:
     checker_code: str = ""
     epsilon: float = 1e-6
     images: list[ProblemImage] = field(default_factory=list)
+    brute_tle_size: float = float("inf")  # kích thước input nhỏ nhất mà brute đã quá giờ
     _files: Iterator[int] = field(default_factory=itertools.count)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -577,10 +578,16 @@ def _run_all(ctx: _Context, std: list[str], brute: list[str], tests: list[_Test]
     def run_one(test: _Test) -> None:
         test.std = run_program(std, test.input, std_timeout, ctx.work)
         # brute chạy trên ví dụ trong đề, small, random và targeted; bỏ qua extreme/tle (quá lớn).
-        if STRATEGIES.get(test.strategy, (0, True, 0))[1]:
-            test.brute = run_program(brute, test.input, BRUTE_TIMEOUT, ctx.work)
-        else:
+        if not STRATEGIES.get(test.strategy, (0, True, 0))[1]:
             test.brute = None
+        elif test.expected is None and len(test.input) >= 2 * ctx.brute_tle_size:
+            # brute đã quá giờ ở test nhỏ hơn nhiều: bỏ qua để không tốn BRUTE_TIMEOUT cho mỗi test lớn
+            test.brute = RunResult("skip", "", "", 0.0)
+        else:
+            test.brute = run_program(brute, test.input, BRUTE_TIMEOUT, ctx.work)
+            if test.brute.status == "tle":
+                with ctx._lock:
+                    ctx.brute_tle_size = min(ctx.brute_tle_size, len(test.input))
         # So sánh một lần ở đây (song song) rồi lưu lại; checker tùy chỉnh tốn một tiến trình mỗi lần so.
         std_ok = test.std.status == "ok"
         brute_ok = bool(test.brute and test.brute.status == "ok")
@@ -592,8 +599,9 @@ def _run_all(ctx: _Context, std: list[str], brute: list[str], tests: list[_Test]
         if std_ok and brute_ok:
             test.agree = ctx.accepts(test.input, test.std.stdout, test.brute.stdout)  # type: ignore[union-attr]
 
+    ordered = sorted(ctx.tests if tests is None else tests, key=lambda t: len(t.input))  # nhỏ trước
     with ThreadPoolExecutor(max_workers=PARALLEL_RUNS) as pool:
-        list(pool.map(run_one, ctx.tests if tests is None else tests))
+        list(pool.map(run_one, ordered))
 
 
 def _usable(test: _Test) -> bool:
@@ -963,7 +971,7 @@ def _pipeline(ctx: _Context) -> tuple[ProblemPackage, VerificationReport, bytes 
 
     compared = [t for t in ctx.tests if t.brute and t.brute.status == "ok" and t.std and t.std.status == "ok"]
     report.brute_compared = len(compared)
-    report.brute_timeouts = sum(1 for t in ctx.tests if t.brute and t.brute.status == "tle")
+    report.brute_timeouts = sum(1 for t in ctx.tests if t.brute and t.brute.status in ("tle", "skip"))
     report.mismatches = len(failures)
     if failures:
         kinds = sorted({kind for kind, _ in failures})
@@ -972,7 +980,7 @@ def _pipeline(ctx: _Context) -> tuple[ProblemPackage, VerificationReport, bytes 
     else:
         status = "ok" if report.brute_compared >= 10 else "warn"
         report.add("Kiểm chứng kép std vs brute", status,
-                   f"Khớp {report.brute_compared} test (brute quá giờ ở {report.brute_timeouts} test lớn)"
+                   f"Khớp {report.brute_compared} test (brute quá giờ/bỏ qua ở {report.brute_timeouts} test lớn)"
                    + ("" if status == "ok" else "; quá ít test được đối chiếu"))
 
     _measure_std(ctx, std_cmd)

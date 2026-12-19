@@ -19,6 +19,9 @@ Quy tắc đề bài:
 Khi có ảnh đính kèm:
 - Ảnh là nguồn đề bài (ảnh chụp/scan đề, hình minh họa, bảng, công thức). Đọc kỹ toàn bộ nội dung trong ảnh.
 - Giữ trung thành ý nghĩa, ràng buộc và ví dụ trong ảnh; chỉ viết lại theo format BNOJ.
+- Chép NGUYÊN VĂN mọi ví dụ input/output trong ảnh (từng chữ số, đúng xuống dòng), không tự tính lại
+  hay rút gọn; giữ đủ số lượng ví dụ. Đọc kỹ lũy thừa/chỉ số trên-dưới trong ràng buộc (10^5, x_i).
+- Hình minh họa (cây, đồ thị, lưới) thì mô tả bằng lời trong phần giải thích nếu cần, không bỏ thông tin.
 - Nếu ảnh mờ hoặc thiếu ràng buộc, chọn giả định hợp lý, nhất quán và nêu rõ trong đề.
 - Phần mô tả dạng text (nếu có) là chỉ dẫn bổ sung, ưu tiên hơn ảnh khi mâu thuẫn.
 

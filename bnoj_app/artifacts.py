@@ -62,7 +62,7 @@ def _validate_tests(output: Path, code: str, count: int) -> None:
         raise GeneratorError(f"Generator tạo file ngoài cấu trúc cho phép: {sample}")
     for path in actual:
         if path.stat().st_size > 100 * 1024 * 1024:
-            raise GeneratorError(f"File quá lớn (>10 MB): {path.name}")
+            raise GeneratorError(f"File quá lớn (>100 MB): {path.name}")
 
 
 def _zip_directory(root: Path, top_name: str) -> bytes:

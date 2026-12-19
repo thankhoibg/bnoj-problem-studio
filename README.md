@@ -75,23 +75,32 @@ Khi đưa vào hàng đợi, mỗi bài là một job riêng và chỉ gửi kè
 
 ## Kiểm chứng kiểu AutoCode
 
-Cài đặt lại từ mô tả thuật toán của [AutoCode](https://arxiv.org/abs/2510.12803) (ICLR 2026; bài báo không công bố mã nguồn hay prompt). Bấm **🧪 Kiểm chứng phiên bản đang xem** trong **Lịch sử kết quả**; tác vụ chạy nền và thường mất 3–8 phút.
+Cài đặt lại từ mô tả thuật toán của [AutoCode](https://arxiv.org/abs/2510.12803) (ICLR 2026; bài báo không công bố mã nguồn hay prompt), cộng thêm vài bước để xử lý đề đọc từ ảnh. Có hai cách chạy:
 
-1. **Ví dụ trong đề** là đáp án chuẩn: lời giải (std) phải khớp.
-2. **Validator** (Alg. 1): LLM sinh 40 input mẫu (10 hợp lệ, 30 gần hợp lệ) và 3 validator; chọn validator phân loại đúng nhiều nhất và chấp nhận mọi ví dụ trong đề.
-3. **Generator** (Alg. 2): 4 chiến lược `small` / `random` / `extreme` / `tle`; mọi input được lọc bằng validator và khử trùng.
-4. **Kiểm chứng kép**: chạy std và lời giải trâu (Python, viết độc lập, không xem std) rồi so kết quả; brute được phép quá giờ trên test lớn.
-5. **Tự sửa** (khác AutoCode, vốn loại bài): khi lệch, gửi phản ví dụ nhỏ nhất cho LLM phân xử bên nào sai và sửa, tối đa 2 vòng.
-6. **Đo độ mạnh bộ test (mutation)**: LLM viết 6 lời giải sai điển hình (tràn số, sai biên, thiếu trường hợp đặc biệt, tham lam sai, O(n²)...). Mutant nào lọt qua mọi test thì sinh thêm test nhắm mục tiêu.
-7. **Chọn bộ test cuối**: ví dụ trong đề, rồi các test bắt được mỗi mutant, rồi chia theo chiến lược, ưu tiên output khác nhau. Output tính bằng std đã kiểm chứng.
+- Tích **🧪 Tự kiểm chứng sau khi sinh** khi tạo truy vấn hoặc khi đưa bộ đề đã tách vào hàng đợi (mặc định bật nếu máy có g++).
+- Bấm **🧪 Kiểm chứng phiên bản đang xem** trong **Lịch sử kết quả**, ví dụ sau khi sửa tay.
 
-Kết quả lưu thành phiên bản mới (kèm `brute`, `validator`, generator test trong thư mục `verify/` của ZIP), bộ test lưu trong SQLite. Thời gian chạy của std được đo trên máy đang chạy app, nên chỉ mang tính tham khảo so với máy chấm.
+Tác vụ chạy nền, thường mất 3–8 phút và vài cent mỗi bài. Danh sách bài hiển thị trạng thái 🧪 của lần kiểm chứng gần nhất.
+
+1. **Đối chiếu với đề gốc** (chỉ khi bài có ảnh/PDF): một lời gọi đọc ảnh độc lập chép nguyên văn ví dụ và liệt kê sai khác nội dung (ràng buộc, format, modulo...) giữa đề viết lại và đề gốc. Lớp chữ của PDF được gửi kèm làm bằng chứng phụ. Ví dụ chép từ ảnh là đáp án chuẩn: output sai trong đề viết lại bị thay, ví dụ bị thiếu được thêm vào bộ kiểm tra.
+2. **Ví dụ trong đề**: lời giải (std) phải khớp.
+3. **Validator** (Alg. 1): 40 input mẫu (10 hợp lệ, 30 gần hợp lệ) và 3 validator; chọn validator phân loại đúng nhiều nhất và chấp nhận mọi ví dụ.
+4. **Cách chấm / Checker** (Alg. 3): LLM phân loại bài so chính xác, so số thực (kèm sai số) hay có nhiều đáp án. Bài nhiều đáp án có 3 checker ứng viên, được chọn bằng khoảng 40 tình huống chấm sẵn (output chuẩn của tình huống do std tính). Mọi phép so sau đó đều đi qua checker.
+5. **Generator** (Alg. 2): 4 chiến lược `small` / `random` / `extreme` / `tle`; mọi input được lọc bằng validator và khử trùng.
+6. **Kiểm chứng kép**: std so với lời giải trâu (Python, viết độc lập, không xem std); brute được phép quá giờ trên test lớn.
+7. **Tự sửa** (khác AutoCode, vốn loại bài): khi lệch, gửi phản ví dụ nhỏ nhất cho LLM phân xử bên nào sai và sửa, tối đa 2 vòng.
+8. **Mutation**: LLM viết 6 lời giải sai điển hình (tràn số, sai biên, thiếu trường hợp đặc biệt, tham lam sai, O(n²)...). Mutant lọt qua mọi test thì sinh thêm test nhắm mục tiêu.
+9. **Time limit**: đo lại std tuần tự trên các test nặng nhất. TL đề xuất = 2.5 × thời gian lâu nhất, làm tròn 100 ms, tối thiểu 0.5 s. Các mutant "chậm" (luôn đúng nhưng bị TLE) phải TLE với TL đề xuất. Nút **Áp dụng TL đề xuất** cập nhật cấu hình bài.
+10. **Chọn bộ test cuối**: ví dụ, rồi các test bắt được mỗi mutant, rồi chia theo chiến lược, ưu tiên output khác nhau. Output tính bằng std đã kiểm chứng.
+
+Kết quả lưu thành phiên bản mới, kèm `brute.py`, `validator.py`, `gen_tests.py`, `checker.py` trong thư mục `verify/` của ZIP. Bộ test lưu trong SQLite.
 
 Hạn chế đã biết:
-- Std và brute đều do LLM viết, nên vẫn có thể sai giống nhau.
-- Mutant "lọt qua" có thể thực ra tương đương lời giải đúng.
-- Chưa có checker cho bài nhiều đáp án: hiện so theo token, số thực có dấu chấm được so với sai số 1e-6.
-- Chưa hỗ trợ bài tương tác.
+- Std và brute đều do LLM viết nên vẫn có thể sai giống nhau. Đối chiếu ví dụ với ảnh gốc giảm rủi ro này với bài từ ảnh.
+- Mutant "lọt qua" có thể thực ra tương đương lời giải đúng: giao diện hiển thị code để người ra đề tự xem.
+- Thời gian đo trên máy chạy app, chỉ để tham khảo so với máy chấm.
+- Checker là script Python theo hợp đồng `checker.py input output answer`; cần chuyển sang định dạng của hệ thống chấm nếu khác.
+- Chưa hỗ trợ bài tương tác (Alg. 4).
 
 ## Lịch sử và tối ưu token
 
