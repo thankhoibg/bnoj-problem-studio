@@ -1,7 +1,10 @@
 # BNOJ Problem Studio
 
-Ứng dụng Streamlit biến một ý tưởng bài toán thành gói bài BNOJ hoàn chỉnh bằng API DeepSeek:
+Ứng dụng Streamlit biến một ý tưởng bài toán — dạng chữ hoặc ảnh chụp đề — thành gói bài BNOJ hoàn chỉnh bằng API DeepSeek:
 
+- nhận ảnh đề bài (PNG/JPEG/WebP/GIF, tối đa 12 ảnh) kèm hoặc thay cho mô tả chữ;
+- tách cả bộ đề (PDF hoặc nhiều ảnh) thành từng bài, tự điền mã bài đọc được trong đề;
+- kiểm chứng kiểu AutoCode: validator, test 4 chiến lược, đối chiếu std với lời giải trâu, tự sửa khi lệch, đo độ mạnh bộ test bằng lời giải sai điển hình;
 - đề Markdown theo format BNOJ;
 - lời giải chuẩn C++17 và phần giải thích;
 - generator Python sinh dữ liệu vào `MABAI/test01/MABAI.inp`, `MABAI.out`, ...;
@@ -12,7 +15,7 @@
 
 ## Cài đặt
 
-Yêu cầu Python 3.10 trở lên.
+Yêu cầu Python 3.10 trở lên. Bước kiểm chứng cần thêm trình biên dịch C++17 (`g++` của MinGW-w64 trên Windows, hoặc `clang++`); có thể chỉ định đường dẫn bằng biến môi trường `BNOJ_CXX`.
 
 ```powershell
 python -m venv .venv
@@ -26,8 +29,10 @@ Copy-Item .env.example .env
 ```dotenv
 DEEPSEEK_API_KEY=your_api_key_here
 DEEPSEEK_BASE_URL=https://api.deepseek.com
-DEEPSEEK_MODEL=deepseek-v4-flash
+DEEPSEEK_MODEL=deepseek-flash
 ```
+
+Model mặc định là `deepseek-flash` (DeepSeek-V4.1-Flash): đây là model DeepSeek duy nhất đọc được ảnh và cũng là model rẻ nhất (off-peak $0.15/1M input cache miss, $0.6/1M output; giờ cao điểm gấp đôi). Mỗi ảnh tính tối đa ~1024 token input. `deepseek-v4-pro` không nhận ảnh — app sẽ báo lỗi nếu chọn nó cho truy vấn có ảnh. Tên cũ `deepseek-v4-flash` vẫn được API chấp nhận và chuyển sang cùng model.
 
 Tên model được cấu hình qua biến môi trường vì tên model khả dụng có thể khác theo tài khoản/endpoint. Có thể sửa ngay trong sidebar của app.
 
@@ -46,24 +51,55 @@ Thay cho `.env`, tạo `.streamlit/secrets.toml`:
 ```toml
 DEEPSEEK_API_KEY = "your_api_key_here"
 DEEPSEEK_BASE_URL = "https://api.deepseek.com"
-DEEPSEEK_MODEL = "deepseek-v4-flash"
+DEEPSEEK_MODEL = "deepseek-flash"
 ```
 
 Không commit `.env` hoặc `secrets.toml`; cả hai đã được thêm vào `.gitignore`.
 
 ## Quy trình sử dụng
 
-1. Nhập ý tưởng, mã bài, số test và giới hạn, rồi bấm **Thêm vào hàng đợi**.
+1. Nhập ý tưởng và/hoặc tải ảnh đề bài, mã bài, số test và giới hạn, rồi bấm **Thêm vào hàng đợi**.
+   Với cả bộ đề: mở **Tách bộ đề (PDF/nhiều ảnh)**, tải file, bấm **Phân tích bộ đề**, sửa bảng (mã bài, trang, TL/ML) rồi đưa các bài đã chọn vào hàng đợi.
 2. Có thể nhập ngay các bài tiếp theo; app xử lý tối đa 3 truy vấn đồng thời.
 3. Mở **Lịch sử kết quả**, làm mới trạng thái và chọn một lần chạy để xem lại.
 4. Chỉnh trực tiếp rồi lưu phiên bản mới, hoặc chọn đúng các phần cần AI sửa.
 5. Đọc lại generator, chạy tạo test và tải ZIP.
+
+## Tách bộ đề nhiều bài
+
+PDF được render thành ảnh JPEG ngay trên máy (thư viện `pypdfium2`, không cần cài thêm phần mềm), tối đa 40 trang mỗi lần. Ảnh và PDF được ghép theo đúng thứ tự tải lên, đánh số trang từ 1.
+
+Bước phân tích chỉ gọi API **một lần** với tất cả các trang (mỗi trang tối đa ~1024 token input) và chỉ nhận về danh sách bài ngắn gọn: mã bài, tiêu đề, các trang liên quan, tóm tắt, TL/ML nếu đề có ghi. Cột *Nguồn mã* cho biết mã được đọc từ đề (📄) hay do AI tự đặt (🤖). Mã sai ký tự được chuẩn hóa, mã trùng được thêm hậu tố.
+
+Khi đưa vào hàng đợi, mỗi bài là một job riêng và chỉ gửi kèm các trang của bài đó. Mã bài vẫn sửa được về sau trong **Lịch sử kết quả** (nút **Đổi mã bài**); tên file test và ZIP dùng mã mới.
+
+## Kiểm chứng kiểu AutoCode
+
+Cài đặt lại từ mô tả thuật toán của [AutoCode](https://arxiv.org/abs/2510.12803) (ICLR 2026; bài báo không công bố mã nguồn hay prompt). Bấm **🧪 Kiểm chứng phiên bản đang xem** trong **Lịch sử kết quả**; tác vụ chạy nền và thường mất 3–8 phút.
+
+1. **Ví dụ trong đề** là đáp án chuẩn: lời giải (std) phải khớp.
+2. **Validator** (Alg. 1): LLM sinh 40 input mẫu (10 hợp lệ, 30 gần hợp lệ) và 3 validator; chọn validator phân loại đúng nhiều nhất và chấp nhận mọi ví dụ trong đề.
+3. **Generator** (Alg. 2): 4 chiến lược `small` / `random` / `extreme` / `tle`; mọi input được lọc bằng validator và khử trùng.
+4. **Kiểm chứng kép**: chạy std và lời giải trâu (Python, viết độc lập, không xem std) rồi so kết quả; brute được phép quá giờ trên test lớn.
+5. **Tự sửa** (khác AutoCode, vốn loại bài): khi lệch, gửi phản ví dụ nhỏ nhất cho LLM phân xử bên nào sai và sửa, tối đa 2 vòng.
+6. **Đo độ mạnh bộ test (mutation)**: LLM viết 6 lời giải sai điển hình (tràn số, sai biên, thiếu trường hợp đặc biệt, tham lam sai, O(n²)...). Mutant nào lọt qua mọi test thì sinh thêm test nhắm mục tiêu.
+7. **Chọn bộ test cuối**: ví dụ trong đề, rồi các test bắt được mỗi mutant, rồi chia theo chiến lược, ưu tiên output khác nhau. Output tính bằng std đã kiểm chứng.
+
+Kết quả lưu thành phiên bản mới (kèm `brute`, `validator`, generator test trong thư mục `verify/` của ZIP), bộ test lưu trong SQLite. Thời gian chạy của std được đo trên máy đang chạy app, nên chỉ mang tính tham khảo so với máy chấm.
+
+Hạn chế đã biết:
+- Std và brute đều do LLM viết, nên vẫn có thể sai giống nhau.
+- Mutant "lọt qua" có thể thực ra tương đương lời giải đúng.
+- Chưa có checker cho bài nhiều đáp án: hiện so theo token, số thực có dấu chấm được so với sai số 1e-6.
+- Chưa hỗ trợ bài tương tác.
 
 ## Lịch sử và tối ưu token
 
 Dữ liệu được lưu tại `data/bnoj.sqlite3` (đã bị loại khỏi Git). Mỗi lần sinh bài là một job; kết quả khởi tạo và mọi chỉnh sửa tiếp theo là các revision bất biến. App lưu cả số input/output token do API báo về để theo dõi chi phí.
 
 Chế độ **Sửa có mục tiêu bằng AI** không gửi lại toàn bộ gói bài. Người dùng chọn một hoặc vài trường như đề bài, code lời giải hoặc generator; request chỉ chứa giá trị hiện tại của các trường đó và phản hồi chỉ được phép chứa đúng các trường đã chọn. Các phần còn lại được ghép lại cục bộ rồi toàn bộ package được validation lại. Để tiết kiệm nhất, chỉ chọn đúng phần thực sự cần thay đổi.
+
+Ảnh đề bài được lưu cùng job (bảng `job_images`) để xem lại. Khi nhờ AI sửa, ảnh gốc chỉ được gửi lại nếu bật ô **Gửi kèm ảnh đề gốc**.
 
 API key không được lưu vào SQLite. Các job đang chạy chỉ giữ key trong bộ nhớ. Nếu tiến trình app bị tắt, những job đang chờ/chạy được đánh dấu thất bại khi khởi động lại và có thể gửi lại thủ công.
 
@@ -78,9 +114,12 @@ Lớp API có timeout, retry, thông báo lỗi dễ hiểu, bóc JSON dự phò
 ```text
 app.py                    Giao diện Streamlit
 bnoj_app/models.py        Schema và validation
+bnoj_app/images.py        Kiểm tra ảnh, render PDF thành ảnh trang
 bnoj_app/prompts.py       Prompt/hợp đồng JSON
 bnoj_app/deepseek.py      Client API và xử lý lỗi
 bnoj_app/artifacts.py     Chạy generator, kiểm tra và đóng ZIP
+bnoj_app/runner.py        Biên dịch/chạy C++ và Python, so output, tách ví dụ trong đề
+bnoj_app/autocode.py      Pipeline kiểm chứng kiểu AutoCode
 bnoj_app/jobs.py          Hàng đợi worker chạy song song
 bnoj_app/storage.py       SQLite lưu job và lịch sử phiên bản
 ```

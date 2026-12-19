@@ -3,8 +3,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 
 from .deepseek import generate_package_with_usage
-from .models import GenerationOptions
-from .storage import add_revision, create_job, set_job_status
+from .images import ProblemImage
+from .models import GenerationOptions, ProblemPackage
+from .storage import (
+    add_revision, create_job, create_verification, set_job_status, update_verification,
+)
 
 
 _EXECUTOR = ThreadPoolExecutor(max_workers=3, thread_name_prefix="bnoj-api")
@@ -17,10 +20,12 @@ def submit_generation(
     api_key: str,
     base_url: str,
     model: str,
+    images: list[ProblemImage] | None = None,
 ) -> str:
-    job_id = create_job(problem_code, idea, options, model)
+    images = list(images or [])
+    job_id = create_job(problem_code, idea, options, model, images)
     _EXECUTOR.submit(
-        _run_generation, job_id, idea, problem_code, options, api_key, base_url, model
+        _run_generation, job_id, idea, problem_code, options, api_key, base_url, model, images
     )
     return job_id
 
@@ -33,11 +38,12 @@ def _run_generation(
     api_key: str,
     base_url: str,
     model: str,
+    images: list[ProblemImage],
 ) -> None:
     set_job_status(job_id, "running")
     try:
         package, usage = generate_package_with_usage(
-            idea, problem_code, options, api_key, base_url, model
+            idea, problem_code, options, api_key, base_url, model, images
         )
         add_revision(
             job_id, package, "Khởi tạo",
@@ -47,3 +53,54 @@ def _run_generation(
     except Exception as exc:
         set_job_status(job_id, "failed", str(exc)[:4000])
 
+
+
+def submit_verification(
+    job_id: str,
+    source_revision_id: int,
+    package: ProblemPackage,
+    problem_code: str,
+    options: GenerationOptions,
+    api_key: str,
+    base_url: str,
+    model: str,
+) -> int:
+    """Đưa pipeline kiểm chứng kiểu AutoCode vào hàng đợi nền."""
+    verification_id = create_verification(job_id, source_revision_id)
+    _EXECUTOR.submit(
+        _run_verification, verification_id, job_id, package, problem_code, options,
+        api_key, base_url, model,
+    )
+    return verification_id
+
+
+def _run_verification(
+    verification_id: int,
+    job_id: str,
+    package: ProblemPackage,
+    problem_code: str,
+    options: GenerationOptions,
+    api_key: str,
+    base_url: str,
+    model: str,
+) -> None:
+    from .autocode import run_autocode  # import muộn: module nặng, chỉ cần khi kiểm chứng
+
+    update_verification(verification_id, status="running", progress="Bắt đầu...")
+    try:
+        updated, report, tests_zip = run_autocode(
+            package, problem_code, options, api_key, base_url, model,
+            progress=lambda message: update_verification(verification_id, progress=message),
+        )
+        revision_id = None
+        if report.verdict != "failed" or updated != package:
+            revision_id = add_revision(
+                job_id, updated, f"Kiểm chứng AutoCode: {report.verdict}",
+                report.prompt_tokens, report.completion_tokens,
+            )
+        update_verification(
+            verification_id, status="completed", progress="Hoàn tất", verdict=report.verdict,
+            report_json=report.model_dump_json(), tests_zip=tests_zip, result_revision_id=revision_id,
+        )
+    except Exception as exc:
+        update_verification(verification_id, status="failed", error=str(exc)[:4000])

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .images import ProblemImage
 from .models import GenerationOptions, ProblemPackage
 
 
@@ -56,10 +57,37 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 UNIQUE(job_id, version)
             );
+            CREATE TABLE IF NOT EXISTS job_images (
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                mime TEXT NOT NULL,
+                data BLOB NOT NULL,
+                PRIMARY KEY (job_id, position)
+            );
+            CREATE TABLE IF NOT EXISTS verifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
+                source_revision_id INTEGER NOT NULL,
+                result_revision_id INTEGER,
+                status TEXT NOT NULL,
+                progress TEXT NOT NULL DEFAULT '',
+                verdict TEXT,
+                report_json TEXT,
+                tests_zip BLOB,
+                error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
             """
         )
         db.execute(
             "UPDATE jobs SET status='failed', error='App đã dừng khi tác vụ đang chạy.', updated_at=? "
+            "WHERE status IN ('queued','running')",
+            (_now(),),
+        )
+        db.execute(
+            "UPDATE verifications SET status='failed', error='App đã dừng khi đang kiểm chứng.', updated_at=? "
             "WHERE status IN ('queued','running')",
             (_now(),),
         )
@@ -69,7 +97,13 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def create_job(problem_code: str, idea: str, options: GenerationOptions, model: str) -> str:
+def create_job(
+    problem_code: str,
+    idea: str,
+    options: GenerationOptions,
+    model: str,
+    images: list[ProblemImage] | None = None,
+) -> str:
     job_id = uuid.uuid4().hex[:12]
     now = _now()
     with _connect() as db:
@@ -77,7 +111,19 @@ def create_job(problem_code: str, idea: str, options: GenerationOptions, model: 
             "INSERT INTO jobs VALUES (?, ?, ?, ?, ?, 'queued', NULL, ?, ?)",
             (job_id, problem_code, idea, options.model_dump_json(), model, now, now),
         )
+        db.executemany(
+            "INSERT INTO job_images (job_id, position, name, mime, data) VALUES (?, ?, ?, ?, ?)",
+            [(job_id, i, img.name, img.mime, img.data) for i, img in enumerate(images or [])],
+        )
     return job_id
+
+
+def get_job_images(job_id: str) -> list[ProblemImage]:
+    with _connect() as db:
+        rows = db.execute(
+            "SELECT name, mime, data FROM job_images WHERE job_id=? ORDER BY position", (job_id,)
+        ).fetchall()
+    return [ProblemImage(data=bytes(row["data"]), mime=row["mime"], name=row["name"]) for row in rows]
 
 
 def set_job_status(job_id: str, status: str, error: str | None = None) -> None:
@@ -112,7 +158,8 @@ def add_revision(
 def list_jobs(limit: int = 100) -> list[dict[str, Any]]:
     with _connect() as db:
         rows = db.execute(
-            """SELECT j.*, COUNT(r.id) AS revision_count
+            """SELECT j.*, COUNT(r.id) AS revision_count,
+                      (SELECT COUNT(*) FROM job_images i WHERE i.job_id=j.id) AS image_count
                FROM jobs j LEFT JOIN revisions r ON r.job_id=j.id
                GROUP BY j.id ORDER BY j.created_at DESC LIMIT ?""",
             (limit,),
@@ -149,3 +196,63 @@ def get_options(job_id: str) -> GenerationOptions:
         raise KeyError(job_id)
     return GenerationOptions.model_validate_json(job["options_json"])
 
+
+
+def set_problem_code(job_id: str, problem_code: str) -> None:
+    """Đổi mã bài của một lần chạy (ví dụ mã do AI đọc từ đề bị sai)."""
+    with _connect() as db:
+        cursor = db.execute(
+            "UPDATE jobs SET problem_code=?, updated_at=? WHERE id=?",
+            (problem_code, _now(), job_id),
+        )
+        if cursor.rowcount == 0:
+            raise KeyError(job_id)
+
+
+# ---- Kiểm chứng kiểu AutoCode ----
+
+_VERIFICATION_FIELDS = {
+    "status", "progress", "verdict", "report_json", "tests_zip", "error", "result_revision_id",
+}
+
+
+def create_verification(job_id: str, source_revision_id: int) -> int:
+    now = _now()
+    with _connect() as db:
+        cursor = db.execute(
+            "INSERT INTO verifications (job_id, source_revision_id, status, created_at, updated_at) "
+            "VALUES (?, ?, 'queued', ?, ?)",
+            (job_id, source_revision_id, now, now),
+        )
+        return int(cursor.lastrowid)
+
+
+def update_verification(verification_id: int, **fields: Any) -> None:
+    unknown = set(fields) - _VERIFICATION_FIELDS
+    if unknown:
+        raise ValueError(f"Trường không hợp lệ: {unknown}")
+    assignments = ", ".join(f"{name}=?" for name in fields)
+    with _connect() as db:
+        db.execute(
+            f"UPDATE verifications SET {assignments}, updated_at=? WHERE id=?",
+            (*fields.values(), _now(), verification_id),
+        )
+
+
+def latest_verification(job_id: str) -> dict[str, Any] | None:
+    with _connect() as db:
+        row = db.execute(
+            "SELECT * FROM verifications WHERE job_id=? ORDER BY id DESC LIMIT 1", (job_id,)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def verification_for_revision(revision_id: int) -> dict[str, Any] | None:
+    """Lần kiểm chứng hoàn tất đã tạo ra revision này (để dùng bộ test đã kiểm chứng)."""
+    with _connect() as db:
+        row = db.execute(
+            "SELECT * FROM verifications WHERE result_revision_id=? AND status='completed' "
+            "ORDER BY id DESC LIMIT 1",
+            (revision_id,),
+        ).fetchone()
+    return dict(row) if row else None

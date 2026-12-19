@@ -3,13 +3,29 @@ from __future__ import annotations
 from dotenv import load_dotenv
 import streamlit as st
 
-from bnoj_app.artifacts import GeneratorError, build_source_zip, run_generator
-from bnoj_app.deepseek import GenerationError, FIELD_LABELS, load_api_config, refine_package
-from bnoj_app.jobs import submit_generation
-from bnoj_app.models import GenerationOptions, ProblemPackage, validate_problem_code
-from bnoj_app.storage import (
-    add_revision, get_job, get_options, get_revision, get_revisions, init_db, list_jobs,
+import json
+
+from bnoj_app.artifacts import GeneratorError, build_source_zip, retarget_tests_zip, run_generator
+from bnoj_app.deepseek import (
+    FIELD_LABELS, GenerationError, ensure_vision_model, load_api_config, refine_package,
+    split_problem_set,
 )
+from bnoj_app.images import (
+    ACCEPTED_EXTENSIONS, DOCUMENT_EXTENSIONS, MAX_DOCUMENT_PAGES, MAX_IMAGES, load_document,
+    load_image, validate_images,
+)
+from bnoj_app.jobs import submit_generation, submit_verification
+from bnoj_app.models import GenerationOptions, ProblemPackage, parse_pages, validate_problem_code
+from bnoj_app.prompts import build_split_idea
+from bnoj_app.storage import (
+    add_revision, get_job, get_job_images, get_options, get_revision, get_revisions, init_db,
+    latest_verification, list_jobs, set_problem_code, verification_for_revision,
+)
+from bnoj_app.runner import find_cpp_compiler
+
+PAGE_CREATE = "Tạo truy vấn"
+PAGE_SPLIT = "Tách bộ đề (PDF/nhiều ảnh)"
+PAGE_HISTORY = "Lịch sử kết quả"
 
 
 load_dotenv()
@@ -30,10 +46,13 @@ st.title("🧩 BNOJ Problem Studio")
 st.caption("Tạo nhiều bài song song, lưu lịch sử và tinh chỉnh từng phần với ít token.")
 
 with st.sidebar:
-    page = st.radio("Điều hướng", ["Tạo truy vấn", "Lịch sử kết quả"])
+    page = st.radio("Điều hướng", [PAGE_CREATE, PAGE_SPLIT, PAGE_HISTORY])
     st.header("Cấu hình DeepSeek")
     base_url = st.text_input("Base URL", value=default_base_url)
-    model = st.text_input("Model", value=default_model)
+    model = st.text_input(
+        "Model", value=default_model,
+        help="deepseek-flash: model DeepSeek duy nhất đọc được ảnh và rẻ nhất.",
+    )
     manual_key = st.text_input("API key", type="password", help="Không được lưu vào lịch sử/SQLite.")
     effective_key = manual_key or api_key
     st.caption("API key: " + ("đã cấu hình ✅" if effective_key else "chưa cấu hình ⚠️"))
@@ -56,6 +75,12 @@ def load_editor(revision_id: int, package: ProblemPackage) -> None:
     st.session_state.edit_explanation = package.solution_explanation
     st.session_state.edit_solution = package.solution_code
     st.session_state.edit_generator = package.generator_code
+    # Các file của bước kiểm chứng không có ô sửa riêng: giữ nguyên theo revision đang xem.
+    st.session_state.edit_verify_files = {
+        "brute_code": package.brute_code,
+        "validator_code": package.validator_code,
+        "test_generator_code": package.test_generator_code,
+    }
 
 
 def package_from_editor() -> ProblemPackage:
@@ -65,16 +90,30 @@ def package_from_editor() -> ProblemPackage:
         solution_explanation=st.session_state.edit_explanation,
         solution_code=st.session_state.edit_solution,
         generator_code=st.session_state.edit_generator,
+        **st.session_state.get("edit_verify_files", {}),
     )
 
 
-if page == "Tạo truy vấn":
+VERDICT_TEXT = {
+    "passed": "✅ Đạt", "warning": "⚠️ Đạt kèm cảnh báo", "failed": "❌ Không đạt",
+}
+STAGE_ICON = {"ok": "✅", "warn": "⚠️", "fail": "❌"}
+
+
+if page == PAGE_CREATE:
     st.subheader("Tạo truy vấn mới")
     st.info("Sau khi đưa vào hàng đợi, bạn có thể nhập bài tiếp theo ngay. Tối đa 3 truy vấn gọi API đồng thời.")
     with st.form("generation_form", clear_on_submit=False):
+        uploads = st.file_uploader(
+            f"Ảnh đề bài (tùy chọn, tối đa {MAX_IMAGES} ảnh)",
+            type=ACCEPTED_EXTENSIONS, accept_multiple_files=True,
+            help="Ảnh chụp/scan đề, hình minh họa, bảng... Khi có ảnh, phần ý tưởng bên dưới có thể để trống "
+                 "hoặc dùng làm chỉ dẫn bổ sung.",
+        )
         idea = st.text_area(
-            "Ý tưởng bài toán", height=180,
-            placeholder="Ví dụ: Cho số nguyên dương n, kiểm tra tổng chữ số...",
+            "Ý tưởng bài toán / chỉ dẫn bổ sung", height=180,
+            placeholder="Ví dụ: Cho số nguyên dương n, kiểm tra tổng chữ số... "
+                        "(có thể để trống nếu đã gửi ảnh đề)",
         )
         first, second, third = st.columns(3)
         with first:
@@ -91,8 +130,10 @@ if page == "Tạo truy vấn":
     if submitted:
         try:
             code = validate_problem_code(problem_code)
-            if len(idea.strip()) < 15:
-                raise ValueError("Mô tả ý tưởng cần ít nhất 15 ký tự.")
+            images = validate_images([load_image(f.getvalue(), f.name) for f in uploads or []])
+            if not images and len(idea.strip()) < 15:
+                raise ValueError("Mô tả ý tưởng cần ít nhất 15 ký tự (hoặc gửi kèm ảnh đề bài).")
+            ensure_vision_model(model, images)
             if not effective_key:
                 raise ValueError("Chưa cấu hình API key.")
             options = GenerationOptions(
@@ -101,10 +142,11 @@ if page == "Tạo truy vấn":
                 extra_requirements=extra,
             )
             job_id = submit_generation(
-                idea, code, options, effective_key, base_url, model
+                idea, code, options, effective_key, base_url, model, images
             )
-            st.success(f"Đã thêm truy vấn {code} vào hàng đợi (ID: {job_id}). Bạn có thể tạo truy vấn tiếp theo.")
-        except ValueError as exc:
+            suffix = f" kèm {len(images)} ảnh" if images else ""
+            st.success(f"Đã thêm truy vấn {code}{suffix} vào hàng đợi (ID: {job_id}). Bạn có thể tạo truy vấn tiếp theo.")
+        except (ValueError, GenerationError) as exc:
             st.error(str(exc))
 
     st.subheader("Trạng thái gần đây")
@@ -114,7 +156,141 @@ if page == "Tạo truy vấn":
     if not recent:
         st.caption("Chưa có truy vấn nào.")
     for job in recent:
-        st.write(f"**{job['problem_code']}** · {status_text(job['status'])} · {job['revision_count']} phiên bản · `{job['id']}`")
+        image_note = f" · 🖼️ {job['image_count']} ảnh" if job["image_count"] else ""
+        st.write(f"**{job['problem_code']}** · {status_text(job['status'])} · {job['revision_count']} phiên bản{image_note} · `{job['id']}`")
+
+elif page == PAGE_SPLIT:
+    import pandas as pd
+
+    st.subheader("Tách bộ đề nhiều bài")
+    st.info(
+        "Tải PDF hoặc nhiều ảnh của cả bộ đề. AI đọc một lần để liệt kê các bài, mã bài và trang của từng bài. "
+        "Kiểm tra/sửa bảng rồi đưa các bài vào hàng đợi; mỗi bài chỉ gửi kèm đúng các trang của nó."
+    )
+    files = st.file_uploader(
+        f"File đề — PDF hoặc ảnh, chọn nhiều file theo đúng thứ tự trang (tối đa {MAX_DOCUMENT_PAGES} trang)",
+        type=DOCUMENT_EXTENSIONS, accept_multiple_files=True, key="split_files",
+    )
+    hint = st.text_input(
+        "Ghi chú cho AI khi tách (tùy chọn)",
+        placeholder="Ví dụ: đề có 4 bài, trang 1 là trang bìa",
+    )
+    if st.button("🔍 Phân tích bộ đề", type="primary", disabled=not files):
+        try:
+            if not effective_key:
+                raise ValueError("Chưa cấu hình API key.")
+            with st.spinner("Đang chuyển PDF thành ảnh..."):
+                doc_pages = load_document([(f.name, f.getvalue()) for f in files or []])
+            with st.spinner(f"AI đang đọc {len(doc_pages)} trang để tách bài..."):
+                found, split_usage = split_problem_set(doc_pages, effective_key, base_url, model, hint)
+            st.session_state.split = {"pages": doc_pages, "problems": found, "usage": split_usage}
+            st.session_state.pop("split_editor", None)
+        except (ValueError, GenerationError) as exc:
+            st.error(str(exc))
+
+    if done := st.session_state.pop("split_submitted", None):
+        st.success("Đã đưa vào hàng đợi: " + ", ".join(done) + ". Xem tiến độ ở trang Lịch sử kết quả.")
+
+    split = st.session_state.get("split")
+    if split:
+        doc_pages = split["pages"]
+        usage = split["usage"]
+        st.caption(
+            f"Tìm thấy {len(split['problems'])} bài trong {len(doc_pages)} trang · "
+            f"token input: {usage.get('prompt_tokens')}, output: {usage.get('completion_tokens')}"
+        )
+        with st.expander(f"Xem {len(doc_pages)} trang đã gửi"):
+            thumb_cols = st.columns(4)
+            for index, img in enumerate(doc_pages):
+                thumb_cols[index % 4].image(img.data, caption=f"Trang {index + 1}", use_container_width=True)
+
+        table = pd.DataFrame([
+            {
+                "Chọn": True,
+                "Mã bài": p.problem_code,
+                "Nguồn mã": "📄 Trong đề" if p.code_from_document else "🤖 AI đặt",
+                "Tiêu đề": p.title,
+                "Trang": ", ".join(map(str, p.pages)),
+                "TL (ms)": p.time_limit_ms,
+                "ML (MB)": p.memory_limit_mb,
+                "Tóm tắt": p.summary,
+            }
+            for p in split["problems"]
+        ])
+        st.markdown("**Danh sách bài** — sửa trực tiếp trong bảng; *Trang* nhận dạng `1, 2` hoặc `3-5`. "
+                    "TL/ML để trống sẽ dùng giá trị mặc định bên dưới.")
+        edited = st.data_editor(
+            table, key="split_editor", num_rows="dynamic", use_container_width=True, hide_index=True,
+            column_config={
+                "Chọn": st.column_config.CheckboxColumn(default=True, width="small"),
+                "Mã bài": st.column_config.TextColumn(required=True, max_chars=40),
+                "Nguồn mã": st.column_config.TextColumn(disabled=True, width="small"),
+                "Trang": st.column_config.TextColumn(required=True, width="small"),
+                "TL (ms)": st.column_config.NumberColumn(min_value=100, max_value=10000, step=100, width="small"),
+                "ML (MB)": st.column_config.NumberColumn(min_value=16, max_value=1024, step=16, width="small"),
+                "Tóm tắt": st.column_config.TextColumn(width="large"),
+            },
+        )
+
+        st.markdown("**Cấu hình chung cho các bài**")
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            split_difficulty = st.selectbox("Độ khó", ["Dễ", "Trung bình", "Khó"], index=1, key="split_difficulty")
+            split_tests = st.number_input("Số test", 1, 100, 20, key="split_tests")
+        with c2:
+            split_seed = st.number_input("Seed", 0, 2_147_483_647, 2026, key="split_seed")
+            split_tl = st.number_input("Time limit mặc định (ms)", 100, 10000, 1000, step=100, key="split_tl")
+        with c3:
+            split_ml = st.number_input("Memory limit mặc định (MB)", 16, 1024, 256, step=16, key="split_ml")
+        split_extra = st.text_area("Yêu cầu bổ sung (áp dụng cho mọi bài)", height=70, key="split_extra")
+
+        chosen = edited[edited["Chọn"].fillna(False).astype(bool)]
+        submit_cols = st.columns([3, 1])
+        if submit_cols[0].button(
+            f"➕ Đưa {len(chosen)} bài đã chọn vào hàng đợi", type="primary",
+            use_container_width=True, disabled=chosen.empty,
+        ):
+            try:
+                if not effective_key:
+                    raise ValueError("Chưa cấu hình API key.")
+                ensure_vision_model(model, doc_pages)
+                planned, seen = [], set()
+                for row_no, row in enumerate(chosen.to_dict("records"), start=1):
+                    label = f"Dòng {row_no}"
+                    try:
+                        code = validate_problem_code(str(row.get("Mã bài") or ""))
+                        if code.upper() in seen:
+                            raise ValueError(f"mã {code} bị trùng.")
+                        seen.add(code.upper())
+                        page_numbers = parse_pages(row.get("Trang") or "", len(doc_pages))
+                        if len(page_numbers) > MAX_IMAGES:
+                            raise ValueError(f"tối đa {MAX_IMAGES} trang mỗi bài.")
+                        tl, ml = row.get("TL (ms)"), row.get("ML (MB)")
+                        row_options = GenerationOptions(
+                            difficulty=split_difficulty, test_count=int(split_tests), seed=int(split_seed),
+                            time_limit_ms=int(split_tl if pd.isna(tl) else tl),
+                            memory_limit_mb=int(split_ml if pd.isna(ml) else ml),
+                            extra_requirements=split_extra,
+                        )
+                    except ValueError as exc:
+                        raise ValueError(f"{label}: {exc}") from exc
+                    idea = build_split_idea(
+                        code, str(row.get("Tiêu đề") or ""), str(row.get("Tóm tắt") or ""),
+                        page_numbers, split_extra,
+                    )
+                    planned.append((idea, code, row_options, [doc_pages[p - 1] for p in page_numbers]))
+                for idea, code, row_options, row_images in planned:
+                    submit_generation(idea, code, row_options, effective_key, base_url, model, row_images)
+                st.session_state.split_submitted = [code for _, code, _, _ in planned]
+                st.session_state.pop("split", None)
+                st.session_state.pop("split_editor", None)
+                st.rerun()
+            except (ValueError, GenerationError) as exc:
+                st.error(str(exc))
+        if submit_cols[1].button("🗑️ Bỏ kết quả tách", use_container_width=True):
+            st.session_state.pop("split", None)
+            st.session_state.pop("split_editor", None)
+            st.rerun()
 
 else:
     jobs = list_jobs()
@@ -135,7 +311,7 @@ else:
         st.stop()
 
     labels = {
-        job["id"]: f"{job['problem_code']} — {status_text(job['status'])} — {job['created_at'][:19]}"
+        job["id"]: f"{job['problem_code']}{' 🖼️' if job['image_count'] else ''} — {status_text(job['status'])} — {job['created_at'][:19]}"
         for job in visible
     }
     selected_job_id = st.selectbox("Chọn lần chạy", list(labels), format_func=labels.get)
@@ -143,8 +319,27 @@ else:
     if not job:
         st.error("Không tìm thấy lần chạy.")
         st.stop()
+    job_images = get_job_images(selected_job_id)
+    code_col, rename_col = st.columns([3, 1], vertical_alignment="bottom")
+    with code_col:
+        new_code = st.text_input(
+            "Mã bài", value=job["problem_code"], key=f"code_{selected_job_id}",
+            help="Mã bài do AI đọc từ đề có thể sai; sửa ở đây. Áp dụng cho tên file test và ZIP.",
+        )
+    with rename_col:
+        if st.button("✏️ Đổi mã bài", use_container_width=True, disabled=new_code.strip() == job["problem_code"]):
+            try:
+                set_problem_code(selected_job_id, validate_problem_code(new_code))
+                st.session_state.tests_zip = {}  # bộ test cũ mang tên file theo mã cũ
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
     with st.expander("Yêu cầu ban đầu"):
-        st.write(job["idea"])
+        if job["idea"].strip():
+            st.write(job["idea"])
+        if job_images:
+            st.image([img.data for img in job_images], caption=[img.name for img in job_images], width=320)
+        st.caption(f"Model: {job['model']}")
         st.json(get_options(selected_job_id).model_dump())
     if job["status"] == "failed":
         st.error(job["error"] or "Tác vụ thất bại.")
@@ -182,6 +377,15 @@ else:
         st.text_area("Code C++17", height=420, key="edit_solution")
     with generator_tab:
         st.text_area("Generator Python", height=600, key="edit_generator")
+        verify_files = st.session_state.get("edit_verify_files", {})
+        for field_name, label in (
+            ("test_generator_code", "Generator test 4 chiến lược (từ kiểm chứng)"),
+            ("validator_code", "Validator được chọn"),
+            ("brute_code", "Lời giải trâu (brute)"),
+        ):
+            if verify_files.get(field_name):
+                with st.expander(label):
+                    st.code(verify_files[field_name], language="python")
     with preview_tab:
         st.markdown(st.session_state.edit_statement)
 
@@ -210,6 +414,12 @@ else:
             "Yêu cầu sửa", height=100,
             placeholder="Ví dụ: sửa ràng buộc n thành 10^9 và cập nhật ví dụ thứ hai.",
         )
+        send_images = False
+        if job_images:
+            send_images = st.checkbox(
+                f"Gửi kèm {len(job_images)} ảnh đề gốc để đối chiếu",
+                help="Tốn thêm tối đa ~1024 token input mỗi ảnh. Chỉ bật khi cần so với đề gốc.",
+            )
         st.caption("Các phần không chọn không được gửi lên API và được giữ nguyên.")
         if st.button("🪄 Sửa và lưu phiên bản mới", type="primary", use_container_width=True):
             try:
@@ -220,6 +430,7 @@ else:
                     refined, usage = refine_package(
                         current, selected_fields, instruction, job["problem_code"],
                         effective_key, base_url, model,
+                        job_images if send_images else None,
                     )
                 add_revision(
                     selected_job_id, refined, instruction,
@@ -231,9 +442,81 @@ else:
             except (ValueError, GenerationError) as exc:
                 st.error(str(exc))
 
-    st.subheader("Bộ test và tải xuống")
     options = get_options(selected_job_id)
+
+    st.subheader("🧪 Kiểm chứng kiểu AutoCode")
+    st.caption(
+        "Validator (chọn 1/3 ứng viên bằng 40 input mẫu) → sinh test 4 chiến lược small/random/extreme/tle → "
+        "lọc & khử trùng → đối chiếu std với lời giải trâu → LLM phân xử và sửa khi lệch (tối đa 2 vòng) → "
+        "đóng gói test với output từ std đã kiểm chứng. Kết quả lưu thành phiên bản mới."
+    )
+    verification = latest_verification(selected_job_id)
+    busy = bool(verification and verification["status"] in ("queued", "running"))
+    compiler = find_cpp_compiler()
+    if not compiler:
+        st.warning("Không tìm thấy g++/clang++ trên máy nên chưa thể kiểm chứng. Cài MinGW-w64 hoặc đặt biến BNOJ_CXX.")
+    verify_col, verify_refresh_col = st.columns([3, 1])
+    with verify_col:
+        if st.button(
+            "🧪 Kiểm chứng phiên bản đang xem", type="primary", use_container_width=True,
+            disabled=busy or not compiler or not effective_key,
+        ):
+            try:
+                submit_verification(
+                    selected_job_id, int(revision_id), package_from_editor(), job["problem_code"],
+                    options, effective_key, base_url, model,
+                )
+                st.rerun()
+            except ValueError as exc:
+                st.error(f"Nội dung chưa hợp lệ: {exc}")
+    with verify_refresh_col:
+        if st.button("🔄 Làm mới", key="verify_refresh", use_container_width=True):
+            st.rerun()
+
+    if verification:
+        if busy:
+            st.info(f"Đang kiểm chứng (bắt đầu từ phiên bản ID {verification['source_revision_id']}): "
+                    f"{verification['progress'] or 'đang chờ...'} — thường mất 2–5 phút.")
+        elif verification["status"] == "failed":
+            st.error("Kiểm chứng bị lỗi: " + (verification["error"] or "không rõ"))
+        else:
+            report = json.loads(verification["report_json"] or "{}")
+            st.markdown(f"**Kết quả gần nhất: {VERDICT_TEXT.get(report.get('verdict'), report.get('verdict'))}** · "
+                        f"token input {report.get('prompt_tokens')}, output {report.get('completion_tokens')}")
+            for stage in report.get("stages", []):
+                st.markdown(f"{STAGE_ICON.get(stage['status'], '•')} **{stage['name']}** — {stage['detail']}")
+            for repair in report.get("repairs", []):
+                st.markdown(f"🔧 {repair}")
+            if verification["result_revision_id"]:
+                st.caption(f"Đã lưu thành revision ID {verification['result_revision_id']} — chọn ở ô Phiên bản "
+                           "để xem lời giải đã sửa, brute, validator, generator và tải bộ test đã kiểm chứng.")
+            mutants = report.get("mutants") or []
+            if mutants:
+                with st.expander(f"Lời giải sai điển hình dùng để đo độ mạnh bộ test ({len(mutants)})"):
+                    status_label = {"killed": "✅ bị bắt", "survived": "⚠️ lọt qua", "compile_error": "— lỗi biên dịch"}
+                    st.dataframe(
+                        [{"Mutant": m["name"], "Kết quả": status_label.get(m["status"], m["status"]),
+                          "Số test bắt (kho)": m["killed_by"], "Bị bắt trong bộ cuối": m["killed_in_final"],
+                          "Lỗi cài vào": m["bug"]} for m in mutants],
+                        use_container_width=True, hide_index=True,
+                    )
+                    st.caption("Mutant 'lọt qua' có thể do bộ test còn yếu, hoặc lời giải đó thực ra tương đương "
+                               "lời giải đúng. Xem code để quyết định.")
+                    for m in mutants:
+                        if m["status"] == "survived" and m.get("code"):
+                            st.markdown(f"**{m['name']}** — {m['bug']}")
+                            st.code(m["code"], language="cpp")
+            with st.expander("Chi tiết từng chiến lược và nhật ký"):
+                st.json({"strategies": report.get("strategies"), "log": report.get("log")})
+
+    st.subheader("Bộ test và tải xuống")
     test_key = int(revision_id)
+    verified = verification_for_revision(int(revision_id))
+    if verified and verified["tests_zip"] and test_key not in st.session_state.tests_zip:
+        st.session_state.tests_zip[test_key] = retarget_tests_zip(verified["tests_zip"], job["problem_code"])
+    if verified:
+        st.success(f"Phiên bản này đã qua kiểm chứng ({VERDICT_TEXT.get(verified['verdict'], verified['verdict'])}); "
+                   "ZIP dùng bộ test đã kiểm chứng.")
     action_col, download_col = st.columns(2)
     with action_col:
         if st.button("▶️ Chạy generator phiên bản đang xem", use_container_width=True):

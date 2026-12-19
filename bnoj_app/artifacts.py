@@ -82,8 +82,30 @@ def build_source_zip(package: ProblemPackage, problem_code: str, tests_zip: byte
         archive.writestr(f"{problem_code}/solution.cpp", package.solution_code)
         archive.writestr(f"{problem_code}/solution.md", package.solution_explanation)
         archive.writestr(f"{problem_code}/generator.py", package.generator_code)
+        for name, code in (
+            ("brute.py", package.brute_code),
+            ("validator.py", package.validator_code),
+            ("gen_tests.py", package.test_generator_code),
+        ):
+            if code.strip():
+                archive.writestr(f"{problem_code}/verify/{name}", code)
         if tests_zip:
             with zipfile.ZipFile(io.BytesIO(tests_zip)) as tests:
                 for name in tests.namelist():
                     archive.writestr(name, tests.read(name))
+    return buffer.getvalue()
+
+
+def retarget_tests_zip(tests_zip: bytes, problem_code: str) -> bytes:
+    """Đổi tên thư mục/file trong zip test theo mã bài hiện tại (khi mã bài bị đổi sau kiểm chứng)."""
+    problem_code = validate_problem_code(problem_code)
+    source = zipfile.ZipFile(io.BytesIO(tests_zip))
+    buffer = io.BytesIO()
+    with source, zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name in source.namelist():
+            parts = name.split("/")
+            if len(parts) != 3:
+                continue
+            extension = Path(parts[2]).suffix
+            archive.writestr(f"{problem_code}/{parts[1]}/{problem_code}{extension}", source.read(name))
     return buffer.getvalue()
