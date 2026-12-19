@@ -27,6 +27,8 @@ Các bước của pipeline kiểm chứng được mô tả trong README, mục
 | 5 | GEOMETRIC, cố ý chép sai ví dụ trong đề (`7 8` → `7 9`) | Bước đối chiếu ảnh gốc phát hiện, dùng `7 8` làm đáp án chuẩn. Vòng sửa xác định đúng **brute sai, std đúng** và chỉ sửa brute | Std không bị thay đổi |
 | 6 | DOUBLESEA (khó nhất: cây, n, q ≤ 5·10⁵, có hình vẽ), chạy đúng chuỗi trong app: tách đề → sinh → tự kiểm chứng | Bước đối chiếu bắt được **lỗi thật do LLM khi sinh đề**: đề gốc S = max(Σk, Σm), đề viết lại S = Σk + Σm. Nút sửa đề sửa đúng, giữ nguyên ví dụ | Std khớp brute của tôi 400/400. Đối chiếu tay với trang 4 của PDF |
 
+| 7 | Hồi quy cuối với code cuối cùng: ROADSIGNS chạy trọn chuỗi trong app | Mọi bước đạt; đối chiếu đề gốc không có sai khác; bắt 5/6 mutant; 10,5 phút | Std khớp 1500/1500. Mutant sống sót (`if` thay `while` khi thu hẹp cửa sổ) không sai ở test nào trong 1500 test nhỏ: nhiều khả năng tương đương |
+
 Chi phí và thời gian (giờ thấp điểm): sinh một bài khoảng $0.02–0.03 và 0.5–3 phút; kiểm chứng khoảng $0.04–0.08 và 4–7 phút mỗi bài.
 
 ## 3. Lỗi tìm ra và đã sửa trong quá trình thử
