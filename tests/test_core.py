@@ -220,3 +220,26 @@ def test_rename_problem_code(tmp_path, monkeypatch):
     assert storage.get_job(job_id)["problem_code"] == "SUMDIG"
     with pytest.raises(KeyError):
         storage.set_problem_code("khongco", "X")
+
+
+def test_refine_field_selection():
+    from bnoj_app.deepseek import GenerationError, _select_fields
+
+    fields = ["statement_markdown"]
+    assert _select_fields({"statement_markdown": "a"}, fields) == {"statement_markdown": "a"}
+    # khóa thừa bị bỏ, không ghi đè trường không được chọn
+    assert _select_fields({"statement_markdown": "a", "solution_code": "x"}, fields) == {"statement_markdown": "a"}
+    # kết quả bị bọc trong object khác
+    assert _select_fields({"current_values": {"statement_markdown": "b"}}, fields) == {"statement_markdown": "b"}
+    with pytest.raises(GenerationError):
+        _select_fields({"title": "x"}, fields)
+
+
+def test_truncated_response_reports_clearly():
+    from types import SimpleNamespace
+
+    from bnoj_app.deepseek import GenerationError, _content_of
+
+    response = SimpleNamespace(choices=[SimpleNamespace(finish_reason="length", message=SimpleNamespace(content='{"a": "'))])
+    with pytest.raises(GenerationError, match="giới hạn token"):
+        _content_of(response)

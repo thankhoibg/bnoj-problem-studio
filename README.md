@@ -99,6 +99,8 @@ Hạn chế đã biết:
 - Std và brute đều do LLM viết nên vẫn có thể sai giống nhau. Đối chiếu ví dụ với ảnh gốc giảm rủi ro này với bài từ ảnh.
 - Mutant "lọt qua" có thể thực ra tương đương lời giải đúng: giao diện hiển thị code để người ra đề tự xem.
 - Thời gian đo trên máy chạy app, chỉ để tham khảo so với máy chấm.
+- Trên Windows, chương trình C++ được biên dịch với stack 256 MB; đặt `BNOJ_STACK_MB` bằng stack của máy chấm (ví dụ 63 cho cấu hình `--stack,66060288`) để bắt được lời giải đệ quy tràn stack.
+- Khi đối chiếu phát hiện sai khác nội dung (ràng buộc, format...), nút **🪄 Nhờ AI sửa đề theo đề gốc** gửi riêng phần đề cùng ảnh gốc để sửa; nên kiểm chứng lại phiên bản mới.
 - Checker là script Python theo hợp đồng `checker.py input output answer`; cần chuyển sang định dạng của hệ thống chấm nếu khác.
 - Chưa hỗ trợ bài tương tác (Alg. 4).
 

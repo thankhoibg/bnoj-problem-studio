@@ -526,6 +526,30 @@ else:
                 if tl_button_col.button("Áp dụng TL đề xuất", use_container_width=True):
                     set_job_options(selected_job_id, options.model_copy(update={"time_limit_ms": recommended_tl}))
                     st.rerun()
+            content_issues = [issue for issue in report.get("fidelity_issues") or []
+                              if issue.startswith("major") and "[so ví dụ]" not in issue]
+            if content_issues and job_images:
+                fix_col, fix_button_col = st.columns([3, 1], vertical_alignment="center")
+                fix_col.markdown(f"📄 Đề viết lại có **{len(content_issues)} sai khác lớn** so với đề gốc "
+                                 "(ví dụ chép sai đã được tự sửa). Có thể nhờ AI sửa phần đề theo ảnh gốc.")
+                if fix_button_col.button("🪄 Nhờ AI sửa đề theo đề gốc", use_container_width=True,
+                                         disabled=not effective_key):
+                    instruction = ("Sửa đề cho khớp tuyệt đối với đề gốc trong ảnh đính kèm, chỉ sửa các sai khác "
+                                   "sau, giữ nguyên mọi phần khác:\n"
+                                   + "\n".join(f"- {issue.split(': ', 1)[-1]}" for issue in content_issues))
+                    try:
+                        with st.spinner("Đang gửi phần đề và ảnh gốc để sửa..."):
+                            fixed, usage = refine_package(
+                                package_from_editor(), ["statement_markdown"], instruction,
+                                job["problem_code"], effective_key, base_url, model, job_images,
+                            )
+                        add_revision(selected_job_id, fixed, "Sửa đề theo đề gốc (từ kiểm chứng)",
+                                     usage.get("prompt_tokens"), usage.get("completion_tokens"))
+                        st.session_state.loaded_revision = None
+                        st.success("Đã lưu phiên bản đề đã sửa. Nên chạy kiểm chứng lại cho phiên bản mới.")
+                        st.rerun()
+                    except (ValueError, GenerationError) as exc:
+                        st.error(str(exc))
             if verification["result_revision_id"]:
                 st.caption(f"Đã lưu thành revision ID {verification['result_revision_id']} — chọn ở ô Phiên bản "
                            "để xem lời giải đã sửa, brute, validator, generator và tải bộ test đã kiểm chứng.")

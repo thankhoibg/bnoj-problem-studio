@@ -16,6 +16,9 @@ from .prompts import SPLIT_SYSTEM_PROMPT, SYSTEM_PROMPT, build_split_content, bu
 DEFAULT_MODEL = "deepseek-flash"
 # Các model đã biết là KHÔNG nhận ảnh; báo lỗi sớm thay vì đợi API trả 400.
 NON_VISION_MODELS = {"deepseek-v4-pro", "deepseek-chat", "deepseek-reasoner"}
+# Giới hạn output (gồm cả token suy luận) cho các lời gọi có trần.
+REFINE_MAX_TOKENS = 48_000
+SPLIT_MAX_TOKENS = 16_000
 
 
 class GenerationError(RuntimeError):
@@ -84,7 +87,10 @@ def call_json(
 
 
 def _content_of(response: Any) -> str:
-    content = (response.choices[0].message.content or "").strip()
+    choice = response.choices[0]
+    if getattr(choice, "finish_reason", None) == "length":
+        raise GenerationError("Phản hồi bị cắt do chạm giới hạn token output. Hãy thử lại hoặc chọn ít phần hơn.")
+    content = (choice.message.content or "").strip()
     if not content:
         raise GenerationError("API trả về nội dung rỗng. Hãy thử lại.")
     return content
@@ -214,23 +220,16 @@ def refine_package(
             client, bool(images),
             model=model,
             temperature=0.15,
-            max_tokens=min(12000, sum({
-                "title": 120,
-                "statement_markdown": 3000,
-                "solution_explanation": 1800,
-                "solution_code": 4000,
-                "generator_code": 6000,
-            }[field] for field in allowed)),
+            # deepseek-flash tính cả token suy luận vào output (sinh bài thường 30-50k token), nên giới hạn
+            # thấp làm JSON bị cắt giữa chừng. Chi phí vẫn thấp vì chỉ gửi/nhận các trường được chọn.
+            max_tokens=REFINE_MAX_TOKENS,
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": user_content},
             ],
         )
         patch = _extract_json(_content_of(response))
-        unexpected = set(patch) - set(allowed)
-        missing = set(allowed) - set(patch)
-        if unexpected or missing:
-            raise GenerationError("API trả về sai phạm vi trường cần sửa.")
+        patch = _select_fields(patch, allowed)
         merged = package.model_copy(update=patch)
         merged = ProblemPackage.model_validate(merged.model_dump())
         usage = getattr(response, "usage", None)
@@ -245,6 +244,21 @@ def refine_package(
         raise GenerationError(f"Nội dung chỉnh sửa chưa hợp lệ: {details}") from exc
     except Exception as exc:
         raise GenerationError(f"Lỗi khi gọi DeepSeek để chỉnh sửa: {exc}") from exc
+
+
+def _select_fields(patch: dict[str, Any], allowed: list[str]) -> dict[str, str]:
+    """Chỉ lấy đúng các trường được phép sửa. Model đôi khi bọc kết quả trong một object
+    (ví dụ {"current_values": {...}}) hoặc trả thêm khóa thừa: bóc lớp bọc, bỏ khóa thừa.
+    Trường không được chọn không bao giờ được ghi đè."""
+    if not set(allowed) <= set(patch):
+        for value in patch.values():
+            if isinstance(value, dict) and set(allowed) <= set(value):
+                patch = value
+                break
+    missing = [field for field in allowed if not isinstance(patch.get(field), str)]
+    if missing:
+        raise GenerationError(f"API không trả đủ phần cần sửa: {', '.join(missing)}. Hãy thử lại.")
+    return {field: patch[field] for field in allowed}
 
 
 def load_api_config(secrets: Any | None = None) -> tuple[str, str, str]:
@@ -284,7 +298,7 @@ def split_problem_set(
             client, True,
             model=model,
             temperature=0.0,
-            max_tokens=4000,
+            max_tokens=SPLIT_MAX_TOKENS,
             messages=[
                 {"role": "system", "content": SPLIT_SYSTEM_PROMPT},
                 {"role": "user", "content": build_split_content(pages, hint)},

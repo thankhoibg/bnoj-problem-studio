@@ -48,7 +48,8 @@ def compile_cpp(code: str, workdir: Path, name: str, timeout: int = 90) -> list[
     source.write_text(code, encoding="utf-8")
     command = [compiler, "-std=c++17", "-O2", "-pipe", str(source), "-o", str(exe)]
     if os.name == "nt":
-        command.insert(-2, "-Wl,--stack,268435456")  # stack 256 MB như đa số OJ
+        stack_mb = int(os.environ.get("BNOJ_STACK_MB", "256"))  # nên đặt bằng stack của máy chấm
+        command.insert(-2, f"-Wl,--stack,{stack_mb * 1024 * 1024}")
     try:
         done = subprocess.run(
             command, cwd=workdir, capture_output=True, text=True, timeout=timeout,
