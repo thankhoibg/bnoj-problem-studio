@@ -81,6 +81,9 @@ def init_db() -> None:
             );
             """
         )
+        columns = {row[1] for row in db.execute("PRAGMA table_info(job_images)")}
+        if "text" not in columns:  # nâng cấp CSDL cũ
+            db.execute("ALTER TABLE job_images ADD COLUMN text TEXT NOT NULL DEFAULT ''")
         db.execute(
             "UPDATE jobs SET status='failed', error='App đã dừng khi tác vụ đang chạy.', updated_at=? "
             "WHERE status IN ('queued','running')",
@@ -112,8 +115,8 @@ def create_job(
             (job_id, problem_code, idea, options.model_dump_json(), model, now, now),
         )
         db.executemany(
-            "INSERT INTO job_images (job_id, position, name, mime, data) VALUES (?, ?, ?, ?, ?)",
-            [(job_id, i, img.name, img.mime, img.data) for i, img in enumerate(images or [])],
+            "INSERT INTO job_images (job_id, position, name, mime, data, text) VALUES (?, ?, ?, ?, ?, ?)",
+            [(job_id, i, img.name, img.mime, img.data, img.text) for i, img in enumerate(images or [])],
         )
     return job_id
 
@@ -121,9 +124,10 @@ def create_job(
 def get_job_images(job_id: str) -> list[ProblemImage]:
     with _connect() as db:
         rows = db.execute(
-            "SELECT name, mime, data FROM job_images WHERE job_id=? ORDER BY position", (job_id,)
+            "SELECT name, mime, data, text FROM job_images WHERE job_id=? ORDER BY position", (job_id,)
         ).fetchall()
-    return [ProblemImage(data=bytes(row["data"]), mime=row["mime"], name=row["name"]) for row in rows]
+    return [ProblemImage(data=bytes(row["data"]), mime=row["mime"], name=row["name"], text=row["text"] or "")
+            for row in rows]
 
 
 def set_job_status(job_id: str, status: str, error: str | None = None) -> None:

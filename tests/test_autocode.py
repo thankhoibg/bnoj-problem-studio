@@ -312,3 +312,49 @@ def test_auto_verify_chains_after_generation(tmp_path, monkeypatch):
     assert [r["change_note"] for r in revisions] == ["Kiểm chứng AutoCode: passed", "Khởi tạo"]
     job = storage.list_jobs()[0]
     assert job["verify_status"] == "completed" and job["verify_verdict"] == "passed"
+
+
+@pytest.mark.skipif(not find_cpp_compiler(), reason="cần g++/clang++")
+def test_fidelity_uses_source_samples():
+    from bnoj_app.images import ProblemImage
+
+    png = bytes.fromhex(
+        "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489"
+        "0000000d49444154789c6360000002000154a24f5d0000000049454e44ae426082"
+    )
+    seen = {}
+
+    def llm(system, user, *args, **kwargs):
+        if system == autocode.FIDELITY_SYSTEM:
+            seen["content"] = user
+            return {"samples": [{"input": "1 2", "output": "3"}, {"input": "5 5", "output": "10"}],
+                    "discrepancies": [{"severity": "minor", "detail": "đề gốc dùng chữ 'tổng'"}]}, {}
+        return fake_llm([])(system, user, *args, **kwargs)
+
+    image = ProblemImage(png, "image/png", "de.pdf · trang 1", "5 5 10")
+    updated, report, tests_zip = autocode.run_autocode(
+        make_package(BUGGY_STD), "SUM2", GenerationOptions(test_count=6), "k", "u", "m", llm=llm, images=[image],
+    )
+    stages = {stage.name: stage for stage in report.stages}
+    # nội dung gửi đi có ảnh và lớp chữ PDF
+    assert any(part.get("type") == "image_url" for part in seen["content"])
+    assert any("5 5 10" in part.get("text", "") for part in seen["content"])
+    assert report.source_samples == 2 and report.samples_total == 3
+    assert stages["Đối chiếu với đề gốc (ảnh)"].status == "warn"  # ví dụ 5 5 bị thiếu trong đề viết lại
+    assert any("5 5" in issue for issue in report.fidelity_issues)
+    assert any(issue.startswith("minor") for issue in report.fidelity_issues)
+    # ví dụ từ ảnh gốc làm lộ lỗi a == b của std và được sửa
+    assert updated.solution_code == GOOD_STD and "std sai ví dụ" in report.repairs[0]
+    with zipfile.ZipFile(io.BytesIO(tests_zip)) as z:
+        assert "5 5" in {z.read(n).decode().strip() for n in z.namelist() if n.endswith(".inp")}
+
+
+def test_job_images_keep_pdf_text(tmp_path, monkeypatch):
+    from bnoj_app import storage
+    from bnoj_app.images import ProblemImage
+
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "t.sqlite3")
+    storage.init_db()
+    storage.init_db()  # chạy lại migration không lỗi
+    job_id = storage.create_job("X", "", GenerationOptions(), "m", [ProblemImage(b"\x89PNG", "image/png", "p1", "abc")])
+    assert storage.get_job_images(job_id)[0].text == "abc"

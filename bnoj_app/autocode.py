@@ -30,6 +30,7 @@ from typing import Any, Callable, Iterator
 from pydantic import BaseModel, Field
 
 from .deepseek import GenerationError, call_json
+from .images import ProblemImage, image_parts
 from .models import GenerationOptions, ProblemPackage, validate_problem_code
 from .runner import (
     CompileError, RunResult, compile_cpp, extract_samples, normalize_input, outputs_match,
@@ -133,6 +134,20 @@ không có comment //.
  "brute_code": "code Python mới nếu brute sai, ngược lại để rỗng"}
 """.strip()
 
+
+FIDELITY_SYSTEM = COMMON_RULES + """
+
+Nhiệm vụ: đối chiếu đề BNOJ đã được viết lại với ĐỀ GỐC trong ảnh (có thể kèm văn bản trích tự động từ PDF).
+Chỉ xét bài được chỉ định; trang có thể chứa phần của bài khác, hãy bỏ qua.
+1. Chép NGUYÊN VĂN mọi ví dụ (input và output) của bài này trong đề gốc, đúng từng ký tự, giữ xuống dòng.
+   KHÔNG tự tính hay sửa. Văn bản trích từ PDF có chữ số chính xác nhưng hay trộn cột bảng và làm hỏng chỉ số
+   trên/dưới (ví dụ 10^5 thành ký tự lạ): dùng ảnh để biết cấu trúc, dùng văn bản để kiểm từng chữ số.
+2. Liệt kê sai khác về NỘI DUNG giữa đề viết lại và đề gốc: ràng buộc/giới hạn, format input/output, yêu cầu,
+   modulo, trường hợp đặc biệt, ví dụ. "major" = làm thay đổi đáp án/lời giải; "minor" = không ảnh hưởng lời giải.
+   Bỏ qua khác biệt câu chữ, điểm subtask, tên file .INP/.OUT. Không có sai khác thì để danh sách rỗng.
+Định dạng: {"samples": [{"input": "...", "output": "..."}],
+ "discrepancies": [{"severity": "major" | "minor", "detail": "..."}]}
+""".strip()
 
 CHECKER_CANDIDATES = 3
 CHECKER_SCENARIOS = 40
@@ -244,6 +259,8 @@ class VerificationReport(BaseModel):
     std_max_seconds: float = 0.0
     std_slow_tests: int = 0
     recommended_time_limit_ms: int = 0
+    source_samples: int = 0  # số ví dụ chép lại từ ảnh gốc
+    fidelity_issues: list[str] = Field(default_factory=list)
     output_kind: str = "exact"  # exact | float | custom
     epsilon: float = 1e-6
     checker_scores: list[int] = Field(default_factory=list)
@@ -287,6 +304,7 @@ class _Context:
     checker: list[str] | None = None  # lệnh chạy checker tùy chỉnh (bài nhiều đáp án)
     checker_code: str = ""
     epsilon: float = 1e-6
+    images: list[ProblemImage] = field(default_factory=list)
     _files: Iterator[int] = field(default_factory=itertools.count)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -344,6 +362,63 @@ def _ask_artifacts(ctx: _Context) -> tuple[list[dict], list[str], str, str, dict
     if not validators or not brute.strip() or not generator.strip():
         raise GenerationError("LLM không trả đủ validator / brute / generator.")
     return cases, validators, brute, generator, checker_info
+
+
+def _ask_fidelity(ctx: _Context) -> dict[str, Any]:
+    package = ctx.package
+    content: list[dict] = [{"type": "text", "text": (
+        f"Bài cần đối chiếu: {package.title} (mã {ctx.problem_code}).\n\nĐề đã viết lại:\n"
+        f"{package.statement_markdown}\n\nCác trang đề gốc:"
+    )}]
+    for index, (image, part) in enumerate(zip(ctx.images, image_parts(ctx.images)), start=1):
+        content.append({"type": "text", "text": f"Trang {index} ({image.name}):"})
+        content.append(part)
+        if image.text:
+            content.append({"type": "text", "text": f"Văn bản trích từ PDF của trang {index}:\n{image.text}"})
+    return ctx.ask(FIDELITY_SYSTEM, content, temperature=0.0)  # type: ignore[arg-type]
+
+
+def _apply_fidelity(ctx: _Context, data: dict[str, Any],
+                    samples: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Ví dụ chép từ ảnh gốc là chuẩn: thay output sai trong đề viết lại, thêm ví dụ bị thiếu."""
+    def key(text: str) -> str:
+        return " ".join(str(text).split())
+
+    source = [
+        (normalize_input(str(item["input"])), str(item["output"]).strip() + "\n")
+        for item in data.get("samples") or []
+        if isinstance(item, dict) and str(item.get("input") or "").strip() and "output" in item
+    ]
+    report = ctx.report
+    report.source_samples = len(source)
+    issues: list[str] = []
+    merged = list(samples)
+    known = {key(inp): out for inp, out in samples}
+    for inp, out in source:
+        k = key(inp)
+        if k in known:
+            if key(known[k]) != key(out):
+                issues.append(f"major: ví dụ input `{k[:80]}` có output `{key(known[k])[:80]}` trong đề viết lại "
+                              f"nhưng `{key(out)[:80]}` trong đề gốc (đã dùng output của đề gốc để kiểm tra)")
+                merged = [(i, out) if key(i) == k else (i, o) for i, o in merged]
+        else:
+            issues.append(f"major: ví dụ input `{k[:80]}` của đề gốc không có trong đề viết lại "
+                          "(thiếu hoặc chép sai; đã thêm vào bộ kiểm tra)")
+            merged.append((inp, out))
+    for item in data.get("discrepancies") or []:
+        if isinstance(item, dict) and str(item.get("detail") or "").strip():
+            severity = "major" if str(item.get("severity")).lower() == "major" else "minor"
+            issues.append(f"{severity}: {str(item['detail'])[:300]}")
+    report.fidelity_issues = issues
+    majors = sum(1 for issue in issues if issue.startswith("major"))
+    status = "warn" if majors or not source else "ok"
+    detail = (f"Chép lại {len(source)} ví dụ từ ảnh gốc; {majors} sai khác lớn, {len(issues) - majors} sai khác nhỏ"
+              + ("" if source else "; không chép được ví dụ nào từ ảnh")
+              + "".join(f"\n• {issue}" for issue in issues[:5]))
+    report.add("Đối chiếu với đề gốc (ảnh)", status, detail)
+    ctx.tests = [_Test(inp, "sample", expected=out) for inp, out in merged]
+    report.samples_total = len(merged)
+    return merged
 
 
 def _setup_checker(ctx: _Context, info: dict[str, Any], std_code: str, validator: list[str],
@@ -781,13 +856,16 @@ def run_autocode(
     model: str,
     progress: Callable[[str], None] = lambda message: None,
     llm: LLM = call_json,
+    images: list[ProblemImage] | None = None,
 ) -> tuple[ProblemPackage, VerificationReport, bytes | None]:
-    """Chạy toàn bộ pipeline. Trả về (package đã cập nhật, báo cáo, zip bộ test hoặc None)."""
+    """Chạy toàn bộ pipeline. Trả về (package đã cập nhật, báo cáo, zip bộ test hoặc None).
+    `images`: ảnh đề gốc (nếu bài được tạo từ ảnh/PDF) để đối chiếu nội dung và ví dụ."""
     problem_code = validate_problem_code(problem_code)
     report = VerificationReport()
     with tempfile.TemporaryDirectory(prefix="bnoj_autocode_") as temp:
         ctx = _Context(package, options, problem_code, llm, (api_key, base_url, model),
                        Path(temp), report, progress)
+        ctx.images = list(images or [])
         try:
             return _pipeline(ctx)
         except (GenerationError, CompileError) as exc:
@@ -806,8 +884,16 @@ def _pipeline(ctx: _Context) -> tuple[ProblemPackage, VerificationReport, bytes 
         report.add("Ví dụ trong đề", "warn", "Không tách được ví dụ (cần #### **Input** / #### **Output** + code block).")
     ctx.tests = [_Test(inp, "sample", expected=out) for inp, out in samples]
 
-    ctx.log("Đang sinh validator, brute, generator, cách chấm (5 lời gọi song song)...")
-    cases, validators, brute_code, generator, checker_info = _ask_artifacts(ctx)
+    with ThreadPoolExecutor(max_workers=1) as side:
+        fidelity = side.submit(_ask_fidelity, ctx) if ctx.images else None
+        ctx.log("Đang sinh validator, brute, generator, cách chấm"
+                + (" và đối chiếu đề gốc" if fidelity else "") + " (song song)...")
+        cases, validators, brute_code, generator, checker_info = _ask_artifacts(ctx)
+        if fidelity is not None:
+            try:
+                samples = _apply_fidelity(ctx, fidelity.result(), samples)
+            except GenerationError as exc:
+                report.add("Đối chiếu với đề gốc (ảnh)", "warn", f"Bỏ qua do lỗi API: {exc}")
 
     ctx.log("Đang chọn validator tốt nhất...")
     validator_cmd, validator_code = _select_validator(ctx, cases, validators, samples)

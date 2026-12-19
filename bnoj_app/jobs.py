@@ -92,6 +92,7 @@ def _run_verification(
     from .autocode import run_autocode  # import muộn: module nặng, chỉ cần khi kiểm chứng
 
     from .runner import find_cpp_compiler
+    from .storage import get_job_images
 
     if not find_cpp_compiler():
         update_verification(verification_id, status="failed",
@@ -102,6 +103,7 @@ def _run_verification(
         updated, report, tests_zip = run_autocode(
             package, problem_code, options, api_key, base_url, model,
             progress=lambda message: update_verification(verification_id, progress=message),
+            images=get_job_images(job_id),
         )
         revision_id = None
         if report.verdict != "failed" or updated != package:

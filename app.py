@@ -514,7 +514,8 @@ else:
             st.markdown(f"**Kết quả gần nhất: {VERDICT_TEXT.get(report.get('verdict'), report.get('verdict'))}** · "
                         f"token input {report.get('prompt_tokens')}, output {report.get('completion_tokens')}")
             for stage in report.get("stages", []):
-                st.markdown(f"{STAGE_ICON.get(stage['status'], '•')} **{stage['name']}** — {stage['detail']}")
+                detail = stage["detail"].replace("\n", "  \n")  # xuống dòng thật trong Markdown
+                st.markdown(f"{STAGE_ICON.get(stage['status'], '•')} **{stage['name']}** — {detail}")
             for repair in report.get("repairs", []):
                 st.markdown(f"🔧 {repair}")
             recommended_tl = report.get("recommended_time_limit_ms") or 0
