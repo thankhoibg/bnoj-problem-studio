@@ -45,13 +45,18 @@ def _run_generation(
         package, usage = generate_package_with_usage(
             idea, problem_code, options, api_key, base_url, model, images
         )
-        add_revision(
+        revision_id = add_revision(
             job_id, package, "Khởi tạo",
             usage.get("prompt_tokens"), usage.get("completion_tokens"),
         )
         set_job_status(job_id, "completed")
     except Exception as exc:
         set_job_status(job_id, "failed", str(exc)[:4000])
+        return
+    if options.auto_verify:
+        submit_verification(
+            job_id, revision_id, package, problem_code, options, api_key, base_url, model,
+        )
 
 
 
@@ -86,6 +91,12 @@ def _run_verification(
 ) -> None:
     from .autocode import run_autocode  # import muộn: module nặng, chỉ cần khi kiểm chứng
 
+    from .runner import find_cpp_compiler
+
+    if not find_cpp_compiler():
+        update_verification(verification_id, status="failed",
+                            error="Không tìm thấy g++/clang++ để biên dịch lời giải. Cài MinGW-w64 hoặc đặt BNOJ_CXX.")
+        return
     update_verification(verification_id, status="running", progress="Bắt đầu...")
     try:
         updated, report, tests_zip = run_autocode(

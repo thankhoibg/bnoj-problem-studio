@@ -72,6 +72,9 @@ for i in range(a.count):
 
 MUTANT_MUL = "#include <iostream>\nint main(){long long a,b;std::cin>>a>>b;std::cout<<(a==1&&b==2?3:(a==40&&b==2?42:a*b))<<\"\\n\";}"
 MUTANT_HIDDEN = "#include <iostream>\nint main(){long long a,b;std::cin>>a>>b;std::cout<<(a==77&&b==33?0:a+b)<<\"\\n\";}"
+MUTANT_SLOW = ("#include <iostream>\nint main(){long long a,b;std::cin>>a>>b;"
+               "if(a==100||b==100){volatile long long s=0;for(long long i=0;i<20000000000LL;i++)s+=i;}"
+               "std::cout<<a+b<<std::endl;}")
 TARGETED_GENERATOR = r'''
 import argparse
 from pathlib import Path
@@ -104,9 +107,12 @@ def fake_llm(calls):
                 {"name": "nhân thay cộng", "bug": "a*b", "code": MUTANT_MUL},
                 {"name": "sai ở 77 33", "bug": "chỉ sai khi a=77, b=33", "code": MUTANT_HIDDEN},
                 {"name": "không biên dịch", "bug": "lỗi cú pháp", "code": "int main( {"},
+                {"name": "chạy chậm", "bug": "đúng nhưng chậm khi có giá trị 100", "code": MUTANT_SLOW},
             ]}, usage
         if system == autocode.TARGETED_SYSTEM:
             return {"generator_code": TARGETED_GENERATOR}, usage
+        if system == autocode.CHECKER_SYSTEM:
+            return {"kind": "exact", "reason": "tổng là duy nhất", "checkers": []}, usage
         raise AssertionError("prompt lạ")
     return llm
 
@@ -158,9 +164,14 @@ def test_pipeline_catches_and_repairs_bug():
     assert report.verdict in ("passed", "warning")
     assert calls.count(autocode.ARBITER_SYSTEM) == 1
     # mutation: mutant dễ bị bắt ngay; mutant ẩn chỉ bị test nhắm mục tiêu bắt; mutant hỏng được ghi nhận
-    assert [m.status for m in report.mutants] == ["killed", "killed", "compile_error"]
+    assert [m.status for m in report.mutants] == ["killed", "killed", "compile_error", "killed"]
     assert report.mutants[1].killed_by == 1 and calls.count(autocode.TARGETED_SYSTEM) == 1
     assert all(m.killed_in_final for m in report.mutants[:2])
+    # time limit: mutant chậm được nhận diện và bị TLE với TL đề xuất; mutant WA không bị coi là chậm
+    assert report.mutants[3].slow and report.mutants[3].tle_with_recommended
+    assert not report.mutants[0].slow and not report.mutants[1].slow
+    assert report.recommended_time_limit_ms == 500  # std rất nhanh -> mức tối thiểu
+    assert stages["Time limit"] == "ok"
     assert stages["Độ mạnh bộ test (mutation)"] == "ok"
     assert "Generator nhắm mục tiêu" in updated.test_generator_code
     with zipfile.ZipFile(io.BytesIO(tests_zip)) as z:
@@ -202,3 +213,102 @@ def test_verification_storage(tmp_path, monkeypatch):
     assert storage.verification_for_revision(5)["tests_zip"] == b"zip"
     with pytest.raises(ValueError):
         storage.update_verification(vid, job_id="x")
+
+
+# ---- Bài nhiều đáp án: cần checker (Alg. 3) ----
+
+SPLIT_STATEMENT = STATEMENT.replace("Hãy tính tổng của chúng.", "Hãy in hai số nguyên dương có tổng bằng a + b.") \
+    .replace("In ra ~a + b~.", "In ra hai số nguyên dương ~x, y~ với ~x + y = a + b~; nếu có nhiều cách, in cách bất kỳ.") \
+    .replace("```text\n3\n```", "```text\n1 2\n```").replace("```\n42\n```", "```\n2 40\n```")
+SPLIT_STD = "#include <iostream>\nint main(){long long a,b;std::cin>>a>>b;std::cout<<1<<' '<<a+b-1<<\"\\n\";}"
+SPLIT_BRUTE = "a, b = map(int, input().split())\nprint(a + b - 1, 1)"
+SPLIT_MUTANT = "#include <iostream>\nint main(){long long a,b;std::cin>>a>>b;std::cout<<0<<' '<<a+b<<\"\\n\";}"
+GOOD_CHECKER = r'''
+import sys
+inp, out, ans = (open(p).read().split() for p in sys.argv[1:4])
+s = int(inp[0]) + int(inp[1])
+if len(out) != 2 or not all(t.lstrip("-").isdigit() for t in out): sys.exit(1)
+x, y = map(int, out)
+sys.exit(0 if x >= 1 and y >= 1 and x + y == s else 1)
+'''
+TOKEN_CHECKER = r'''
+import sys
+out, ans = (open(p).read().split() for p in sys.argv[2:4])
+sys.exit(0 if out == ans else 1)
+'''
+
+
+def test_checker_selected_for_multiple_answers():
+    if not find_cpp_compiler():
+        pytest.skip("cần g++/clang++")
+
+    def llm(system, user, *args, **kwargs):
+        usage = {"prompt_tokens": 1, "completion_tokens": 1}
+        if system == autocode.CHECKER_SYSTEM:
+            return {"kind": "custom", "reason": "nhiều cặp x, y", "checkers": [TOKEN_CHECKER, GOOD_CHECKER]}, usage
+        if system == autocode.CHECKER_SCENARIO_SYSTEM:
+            scenarios = [{"input": "3 4\n", "output": f"{x} {7 - x}\n", "verdict": "AC"} for x in range(1, 7)]
+            scenarios += [{"input": "3 4\n", "output": bad, "verdict": "WA"} for bad in ("0 7\n", "3 3\n", "7\n", "8 -1\n")]
+            return {"scenarios": scenarios}, usage
+        if system == autocode.BRUTE_SYSTEM:
+            return {"brute_code": SPLIT_BRUTE}, usage
+        if system == autocode.MUTANT_SYSTEM:
+            return {"mutants": [{"name": "in số 0", "bug": "x = 0", "code": SPLIT_MUTANT}]}, usage
+        if system == autocode.ARBITER_SYSTEM:
+            raise AssertionError("checker đúng thì std và brute không được coi là lệch")
+        return fake_llm([])(system, user, *args, **kwargs)
+
+    package = make_package(SPLIT_STD).model_copy(update={"statement_markdown": SPLIT_STATEMENT})
+    updated, report, tests_zip = autocode.run_autocode(
+        package, "SPLIT", GenerationOptions(test_count=8), "k", "u", "m", llm=llm,
+    )
+    stages = {stage.name: stage.status for stage in report.stages}
+    assert report.output_kind == "custom"
+    assert report.checker_scores[1] > report.checker_scores[0]  # checker so chuỗi bị loại
+    assert updated.checker_code.strip() == GOOD_CHECKER.strip()
+    assert report.samples_passed == 2 and not report.repairs  # "1 2" vs std "1 2"; "2 40" vs std "1 41"
+    assert stages["Kiểm chứng kép std vs brute"] == "ok"
+    assert report.mutants[0].status == "killed"
+    assert tests_zip is not None
+
+
+def test_recommend_time_limit():
+    assert autocode.recommend_time_limit_ms(0.01) == 500
+    assert autocode.recommend_time_limit_ms(0.33) == 900  # 0.825 -> 0.9
+    assert autocode.recommend_time_limit_ms(1.0) == 2500
+    assert autocode.recommend_time_limit_ms(100) == 10000
+
+
+def test_auto_verify_chains_after_generation(tmp_path, monkeypatch):
+    import time
+
+    from bnoj_app import jobs, runner, storage
+    from bnoj_app.prompts import build_user_prompt
+
+    assert "auto_verify" not in build_user_prompt("ý tưởng", "X", GenerationOptions(auto_verify=True))
+    monkeypatch.setattr(storage, "DB_PATH", tmp_path / "chain.sqlite3")
+    storage.init_db()
+    package = make_package(GOOD_STD)
+    monkeypatch.setattr(jobs, "generate_package_with_usage",
+                        lambda *args: (package, {"prompt_tokens": 1, "completion_tokens": 2}))
+    report = autocode.VerificationReport(verdict="passed", prompt_tokens=3, completion_tokens=4)
+    seen = {}
+
+    def fake_run(pkg, code, options, *args, **kwargs):
+        seen["code"] = code
+        return pkg.model_copy(update={"brute_code": "print(1)"}), report, b"zip"
+
+    monkeypatch.setattr(autocode, "run_autocode", fake_run)
+    monkeypatch.setattr(runner, "find_cpp_compiler", lambda: "g++")
+    job_id = jobs.submit_generation("Một ý tưởng đủ dài", "AUTO", GenerationOptions(auto_verify=True),
+                                    "k", "u", "m")
+    for _ in range(200):
+        verification = storage.latest_verification(job_id)
+        if verification and verification["status"] == "completed":
+            break
+        time.sleep(0.05)
+    assert verification and verification["verdict"] == "passed" and seen["code"] == "AUTO"
+    revisions = storage.get_revisions(job_id)
+    assert [r["change_note"] for r in revisions] == ["Kiểm chứng AutoCode: passed", "Khởi tạo"]
+    job = storage.list_jobs()[0]
+    assert job["verify_status"] == "completed" and job["verify_verdict"] == "passed"

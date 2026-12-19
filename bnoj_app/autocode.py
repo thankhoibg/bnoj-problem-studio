@@ -17,13 +17,15 @@ from __future__ import annotations
 
 import hashlib
 import io
+import itertools
 import json
+import threading
 import tempfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from pydantic import BaseModel, Field
 
@@ -132,6 +134,38 @@ không có comment //.
 """.strip()
 
 
+CHECKER_CANDIDATES = 3
+CHECKER_SCENARIOS = 40
+
+CHECKER_SYSTEM = COMMON_RULES + f"""
+
+Nhiệm vụ: xác định cách chấm output của bài này.
+- "exact": mỗi input có DUY NHẤT một output đúng (so theo token, bỏ qua khoảng trắng). Phần lớn bài thuộc loại này.
+- "float": output gồm số thực được chấp nhận theo sai số; cho "epsilon" (sai số tuyệt đối/tương đối) theo đề,
+  mặc định 1e-6.
+- "custom": có NHIỀU output đúng (in một nghiệm bất kỳ, một đường đi bất kỳ, thứ tự tùy ý, YES/yes...).
+  Khi đó viết {CHECKER_CANDIDATES} checker Python 3 khác nhau.
+Hợp đồng checker: chạy `python checker.py input.txt output.txt answer.txt` (input, output thí sinh, output của
+lời giải chuẩn). Exit code 0 = chấp nhận, 1 = sai (in lý do ngắn ra stderr). Phải kiểm tra output thí sinh
+ĐÚNG ĐỊNH DẠNG và THỎA YÊU CẦU của đề (tự kiểm tính hợp lệ của nghiệm, dùng answer.txt để biết giá trị tối ưu
+hoặc biết có nghiệm hay không), không được chỉ so chuỗi với answer. Không tin output thí sinh: thiếu/thừa
+token, số ngoài miền, nghiệm không hợp lệ đều là sai. Chỉ thư viện chuẩn, không mạng.
+Định dạng: {{"kind": "exact" | "float" | "custom", "epsilon": 1e-6, "reason": "lý do ngắn",
+ "checkers": ["code 1", "code 2", "code 3"] (chỉ khi custom, ngược lại để [])}}
+""".strip()
+
+CHECKER_SCENARIO_SYSTEM = COMMON_RULES + f"""
+
+Nhiệm vụ: tạo bộ tình huống để CHẤM các checker của một bài có nhiều output đúng. Tạo {CHECKER_SCENARIOS}
+tình huống với input NHỎ. Mỗi tình huống gồm input, một output "thí sinh" và kết luận đúng:
+- khoảng một nửa là output ĐÚNG nhưng KHÁC cách in thông thường (nghiệm khác, thứ tự khác, chữ hoa/thường nếu
+  đề cho phép) -> "AC";
+- nửa còn lại là output SAI tinh vi: nghiệm vi phạm điều kiện, không tối ưu, sai số lượng token, số ngoài miền,
+  báo vô nghiệm khi có nghiệm (và ngược lại) -> "WA".
+Tự giải tay để chắc chắn kết luận đúng. Input phải thỏa mọi ràng buộc của đề.
+Định dạng: {{"scenarios": [{{"input": "...", "output": "...", "verdict": "AC" | "WA", "note": "..."}}]}}
+""".strip()
+
 MUTANT_COUNT = 6
 
 MUTANT_SYSTEM = COMMON_RULES + f"""
@@ -190,6 +224,9 @@ class MutantResult(BaseModel):
     killed_by: int = 0  # số test (trong kho) bắt được mutant
     killed_in_final: bool = False
     code: str = ""  # lưu lại để người ra đề tự xem mutant sống sót là bug thật hay tương đương
+    slow: bool = False  # chỉ bị bắt vì TLE (luôn đúng khi chạy xong)
+    slowest_seconds: float = 0.0
+    tle_with_recommended: bool | None = None
 
 
 class VerificationReport(BaseModel):
@@ -206,6 +243,11 @@ class VerificationReport(BaseModel):
     repairs: list[str] = Field(default_factory=list)
     std_max_seconds: float = 0.0
     std_slow_tests: int = 0
+    recommended_time_limit_ms: int = 0
+    output_kind: str = "exact"  # exact | float | custom
+    epsilon: float = 1e-6
+    checker_scores: list[int] = Field(default_factory=list)
+    checker_scenarios: int = 0
     final_tests: int = 0
     mutants: list[MutantResult] = Field(default_factory=list)
     prompt_tokens: int = 0
@@ -224,6 +266,11 @@ class _Test:
     std: RunResult | None = None
     brute: RunResult | None = None
     kills: set[int] = field(default_factory=set)  # chỉ số các mutant mà test này bắt được
+    sample_ok: bool | None = None  # std đúng với output trong đề (chỉ với ví dụ)
+    brute_sample_ok: bool | None = None
+    agree: bool | None = None  # brute được checker chấp nhận so với std (None: không so được)
+    std_measured: bool = False
+    mutant_runs: dict[int, tuple[str, float, bool]] = field(default_factory=dict)  # (status, giây, đúng)
 
 
 @dataclass
@@ -237,12 +284,36 @@ class _Context:
     report: VerificationReport
     progress: Callable[[str], None]
     tests: list[_Test] = field(default_factory=list)
+    checker: list[str] | None = None  # lệnh chạy checker tùy chỉnh (bài nhiều đáp án)
+    checker_code: str = ""
+    epsilon: float = 1e-6
+    _files: Iterator[int] = field(default_factory=itertools.count)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def ask(self, system: str, user: str, **kwargs: Any) -> dict[str, Any]:
         data, usage = self.llm(system, user, *self.llm_args, **kwargs)
-        self.report.prompt_tokens += usage.get("prompt_tokens") or 0
-        self.report.completion_tokens += usage.get("completion_tokens") or 0
+        with self._lock:
+            self.report.prompt_tokens += usage.get("prompt_tokens") or 0
+            self.report.completion_tokens += usage.get("completion_tokens") or 0
         return data
+
+    def accepts(self, input_text: str, answer: str, output: str, checker: list[str] | None = None) -> bool:
+        """`output` có được chấp nhận khi đáp án chuẩn là `answer` không (checker hoặc so token)."""
+        checker = checker or self.checker
+        if not checker:
+            return outputs_match(answer, output, self.epsilon)
+        with self._lock:
+            stem = self.work / "chk" / f"{next(self._files)}"
+        stem.parent.mkdir(exist_ok=True)
+        paths = []
+        for suffix, content in (("in", input_text), ("out", output), ("ans", answer)):
+            path = stem.with_suffix(f".{suffix}")
+            path.write_text(content, encoding="utf-8")
+            paths.append(str(path))
+        result = run_program(checker, "", timeout=20, cwd=self.work, args=paths)
+        for path in paths:
+            Path(path).unlink(missing_ok=True)
+        return result.status == "ok"
 
     def log(self, message: str) -> None:
         self.report.log.append(message)
@@ -251,23 +322,91 @@ class _Context:
 
 # --------------------------------------------------------------------------- stages
 
-def _ask_artifacts(ctx: _Context) -> tuple[list[dict], list[str], str, str]:
-    """Bốn lời gọi LLM độc lập, chạy song song: eval cases, validators, brute, generator.
+def _ask_artifacts(ctx: _Context) -> tuple[list[dict], list[str], str, str, dict[str, Any]]:
+    """Năm lời gọi LLM độc lập, chạy song song: eval cases, validators, brute, generator, cách chấm.
     brute không được xem lời giải chuẩn để tránh lỗi chung (SAGA, NeurIPS 2025)."""
     problem = _problem_payload(ctx.package, ctx.options)
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=5) as pool:
         f_cases = pool.submit(ctx.ask, EVAL_CASES_SYSTEM, problem, temperature=0.4)
         f_vals = pool.submit(ctx.ask, VALIDATOR_SYSTEM, problem, temperature=0.3)
         f_brute = pool.submit(ctx.ask, BRUTE_SYSTEM, problem, temperature=0.1)
         f_gen = pool.submit(ctx.ask, GENERATOR_SYSTEM, problem, temperature=0.3)
+        f_check = pool.submit(ctx.ask, CHECKER_SYSTEM, problem, temperature=0.2)
         cases = f_cases.result().get("cases") or []
         validators = [v for v in (f_vals.result().get("validators") or []) if isinstance(v, str) and v.strip()]
         brute = str(f_brute.result().get("brute_code") or "")
         generator = str(f_gen.result().get("generator_code") or "")
+        try:
+            checker_info = f_check.result()
+        except GenerationError as exc:  # không chặn cả pipeline: quay về so theo token
+            checker_info = {"kind": "exact", "reason": f"không xác định được ({exc})"}
     cases = [c for c in cases if isinstance(c, dict) and isinstance(c.get("input"), str)]
     if not validators or not brute.strip() or not generator.strip():
         raise GenerationError("LLM không trả đủ validator / brute / generator.")
-    return cases, validators, brute, generator
+    return cases, validators, brute, generator, checker_info
+
+
+def _setup_checker(ctx: _Context, info: dict[str, Any], std_code: str, validator: list[str],
+                   samples: list[tuple[str, str]]) -> None:
+    """Alg. 3 của AutoCode: chỉ dựng checker khi bài có nhiều đáp án; chọn 1/3 ứng viên bằng tình huống
+    chấm sẵn. Khác bài báo: output chuẩn của tình huống do std tính, không để LLM tự viết."""
+    report = ctx.report
+    kind = str(info.get("kind") or "exact").strip().lower()
+    reason = str(info.get("reason") or "")[:200]
+    if kind == "float":
+        try:
+            eps = float(info.get("epsilon") or 1e-6)
+        except (TypeError, ValueError):
+            eps = 1e-6
+        ctx.epsilon = report.epsilon = min(1e-2, max(1e-12, eps))
+        report.output_kind = "float"
+        report.add("Cách chấm output", "ok", f"So số thực với sai số {ctx.epsilon:g}. {reason}")
+        return
+    candidates = [c for c in (info.get("checkers") or []) if isinstance(c, str) and c.strip()]
+    if kind != "custom" or not candidates:
+        report.add("Cách chấm output", "ok" if kind != "custom" else "warn",
+                   ("So chính xác theo token. " if kind != "custom"
+                    else "Bài có nhiều đáp án nhưng LLM không trả checker; tạm so theo token. ") + reason)
+        return
+
+    report.output_kind = "custom"
+    ctx.log("Bài có nhiều đáp án: dựng và chọn checker...")
+    data = ctx.ask(CHECKER_SCENARIO_SYSTEM, _problem_payload(ctx.package, ctx.options), temperature=0.4)
+    try:
+        std_cmd: list[str] | None = compile_cpp(std_code, ctx.work, "std_for_checker")
+    except CompileError:
+        std_cmd = None
+    scenarios: list[tuple[str, str, str, bool]] = []
+    for item in data.get("scenarios") or []:
+        if not isinstance(item, dict) or not isinstance(item.get("input"), str) or std_cmd is None:
+            continue
+        text = normalize_input(item["input"])
+        if not _run_validator(ctx, validator, text)[0]:
+            continue  # Alg. 3: bỏ tình huống có input không hợp lệ
+        ref = run_program(std_cmd, text, 10, ctx.work)
+        if ref.status == "ok":
+            verdict = str(item.get("verdict") or "").upper() == "AC"
+            scenarios.append((text, str(item.get("output") or ""), ref.stdout, verdict))
+    for sample_input, expected in samples:  # kiểm tra tối thiểu, chắc chắn đúng
+        scenarios.append((sample_input, expected, expected, True))
+        scenarios.append((sample_input, "", expected, False))
+    commands = [python_command(code, ctx.work, f"checker{i}") for i, code in enumerate(candidates)]
+
+    def score(command: list[str]) -> int:
+        with ThreadPoolExecutor(max_workers=PARALLEL_RUNS) as pool:
+            verdicts = pool.map(lambda sc: ctx.accepts(sc[0], sc[2], sc[1], checker=command) == sc[3], scenarios)
+            return sum(verdicts)
+
+    report.checker_scores = [score(command) for command in commands]
+    report.checker_scenarios = len(scenarios)
+    best = max(range(len(commands)), key=lambda i: report.checker_scores[i])
+    ctx.checker, ctx.checker_code = commands[best], candidates[best]
+    accuracy = report.checker_scores[best] / max(1, len(scenarios))
+    report.add(
+        "Cách chấm output", "ok" if accuracy >= 0.9 else "warn",
+        f"Nhiều đáp án đúng → checker tùy chỉnh #{best + 1}, chấm đúng {report.checker_scores[best]}/"
+        f"{len(scenarios)} tình huống (các ứng viên: {report.checker_scores}). {reason}",
+    )
 
 
 def _run_validator(ctx: _Context, command: list[str], text: str) -> tuple[bool, str]:
@@ -367,22 +506,87 @@ def _run_all(ctx: _Context, std: list[str], brute: list[str], tests: list[_Test]
             test.brute = run_program(brute, test.input, BRUTE_TIMEOUT, ctx.work)
         else:
             test.brute = None
+        # So sánh một lần ở đây (song song) rồi lưu lại; checker tùy chỉnh tốn một tiến trình mỗi lần so.
+        std_ok = test.std.status == "ok"
+        brute_ok = bool(test.brute and test.brute.status == "ok")
+        test.sample_ok = test.brute_sample_ok = test.agree = None
+        if test.expected is not None:
+            test.sample_ok = std_ok and ctx.accepts(test.input, test.expected, test.std.stdout)
+            if brute_ok:
+                test.brute_sample_ok = ctx.accepts(test.input, test.expected, test.brute.stdout)  # type: ignore[union-attr]
+        if std_ok and brute_ok:
+            test.agree = ctx.accepts(test.input, test.std.stdout, test.brute.stdout)  # type: ignore[union-attr]
 
     with ThreadPoolExecutor(max_workers=PARALLEL_RUNS) as pool:
         list(pool.map(run_one, ctx.tests if tests is None else tests))
 
 
 def _usable(test: _Test) -> bool:
-    """Test dùng được: std chạy ổn và (nếu brute chạy xong) khớp brute."""
-    return bool(
-        test.std and test.std.status == "ok"
-        and not (test.brute and test.brute.status == "ok" and not outputs_match(test.brute.stdout, test.std.stdout))
-        and not (test.expected is not None and not outputs_match(test.expected, test.std.stdout))
-    )
+    """Test dùng được: std chạy ổn, khớp brute (nếu so được) và khớp đề (nếu là ví dụ)."""
+    return bool(test.std and test.std.status == "ok" and test.agree is not False and test.sample_ok is not False)
+
+
+def _measure_std(ctx: _Context, std_cmd: list[str], count: int = 5) -> None:
+    """Thời gian đo lúc chạy song song (cùng brute) bị nhiễu: đo lại tuần tự trên các test nặng nhất,
+    lấy giá trị nhỏ nhất của 2 lần chạy."""
+    limit = ctx.options.time_limit_ms / 1000
+    heaviest = sorted((t for t in ctx.tests if t.std and t.std.status == "ok"),
+                      key=lambda t: (t.std.seconds, len(t.input)), reverse=True)[:count]  # type: ignore[union-attr]
+    for test in heaviest:
+        runs = [run_program(std_cmd, test.input, max(5.0, 3 * limit), ctx.work) for _ in range(2)]
+        seconds = [r.seconds for r in runs if r.status == "ok"]
+        if seconds:
+            test.std.seconds = min(seconds)  # type: ignore[union-attr]
+            test.std_measured = True
+    times = [t.std.seconds for t in ctx.tests if t.std and t.std.status == "ok"]
+    ctx.report.std_max_seconds = round(max(times, default=0.0), 3)
+    ctx.report.std_slow_tests = sum(1 for s in times if s > limit)
+
+
+def recommend_time_limit_ms(std_seconds: float) -> int:
+    """TL đề xuất: 2.5 lần thời gian std lâu nhất, làm tròn lên 100 ms, tối thiểu 500 ms, tối đa 10 s."""
+    raw = max(0.5, 2.5 * std_seconds)
+    return int(min(10_000, -(-raw * 1000 // 100) * 100))
+
+
+def _time_limit_stage(ctx: _Context) -> None:
+    report = ctx.report
+    limit = ctx.options.time_limit_ms / 1000
+    std_tle = sum(1 for t in ctx.tests if t.std and t.std.status == "tle")
+    recommended = recommend_time_limit_ms(report.std_max_seconds)
+    report.recommended_time_limit_ms = recommended
+    notes = [f"std lâu nhất {report.std_max_seconds:.2f}s trên máy này → TL đề xuất {recommended / 1000:g}s "
+             f"(đang đặt {limit:g}s)"]
+    status = "ok"
+    if std_tle or report.std_max_seconds > limit:
+        status = "warn"
+        notes.append("std vượt TL đang đặt" + (f", {std_tle} test quá {max(5.0, 3 * limit):.0f}s" if std_tle else ""))
+    elif report.std_max_seconds * 1.5 > limit:
+        status = "warn"
+        notes.append("TL đang đặt quá sát std (nên >= 1.5 lần)")
+
+    # Mutant "chậm": mọi lần chạy xong đều đúng, chỉ bị bắt do TLE -> phải TLE với TL đề xuất.
+    for index, mutant in enumerate(report.mutants):
+        runs = [t.mutant_runs[index] for t in ctx.tests if index in t.mutant_runs]
+        statuses = {status_ for status_, _, _ in runs}
+        if "tle" not in statuses or "re" in statuses \
+                or any(status_ == "ok" and not correct for status_, _, correct in runs):
+            continue
+        slowest = max((float("inf") if status_ == "tle" else seconds) for status_, seconds, _ in runs)
+        mutant.slow = True
+        mutant.slowest_seconds = round(min(slowest, 999.0), 3)
+        separated = slowest > recommended / 1000
+        mutant.tle_with_recommended = separated
+        notes.append(f"lời giải chậm '{mutant.name}' "
+                     + ("bị TLE với TL đề xuất ✓" if separated
+                        else f"vẫn chạy kịp ({slowest:.2f}s): test chưa đủ nặng hoặc lời giải này không thật sự chậm"))
+        if not separated:
+            status = "warn"
+    report.add("Time limit", status, "; ".join(notes) + ". Thời gian đo trên máy đang chạy app, chỉ để tham khảo.")
 
 
 def _run_mutants(ctx: _Context, mutants: list[tuple[int, list[str]]], tests: list[_Test]) -> None:
-    """Ghi vào test.kills các mutant bị test bắt (WA/RE/TLE)."""
+    """Ghi vào test.kills các mutant bị test bắt (WA/RE/TLE) và lưu thời gian chạy để hiệu chỉnh TL."""
     limit = ctx.options.time_limit_ms / 1000
 
     def run_pair(pair: tuple[int, list[str], _Test]) -> None:
@@ -390,7 +594,9 @@ def _run_mutants(ctx: _Context, mutants: list[tuple[int, list[str]]], tests: lis
         assert test.std is not None
         timeout = max(2 * limit, 3 * test.std.seconds + 0.5)  # bù nhiễu máy: chỉ tính TLE khi chậm rõ rệt
         result = run_program(command, test.input, timeout, ctx.work)
-        if result.status != "ok" or not outputs_match(test.std.stdout, result.stdout):
+        correct = result.status == "ok" and ctx.accepts(test.input, test.std.stdout, result.stdout)
+        test.mutant_runs[index] = (result.status, result.seconds, correct)
+        if not correct:
             test.kills.add(index)
 
     pairs = [(index, command, test) for index, command in mutants for test in tests if _usable(test)]
@@ -453,17 +659,17 @@ def _failures(ctx: _Context) -> list[tuple[str, _Test]]:
         std, brute = test.std, test.brute
         assert std is not None
         if test.expected is not None:
-            if std.status != "ok" or not outputs_match(test.expected, std.stdout):
+            if test.sample_ok is False:
                 failures.append(("std sai ví dụ trong đề", test))
                 continue
-            if brute and brute.status == "ok" and not outputs_match(test.expected, brute.stdout):
+            if test.brute_sample_ok is False:
                 failures.append(("brute sai ví dụ trong đề", test))
                 continue
         if std.status == "re":
             failures.append(("std lỗi runtime", test))
         elif brute and brute.status == "re":
             failures.append(("brute lỗi runtime", test))
-        elif brute and brute.status == "ok" and std.status == "ok" and not outputs_match(brute.stdout, std.stdout):
+        elif test.agree is False:
             failures.append(("std và brute khác kết quả", test))
     return failures
 
@@ -488,6 +694,10 @@ def _arbitrate(ctx: _Context, kind: str, test: _Test, total: int, std_code: str,
         "std_code": std_code,
         "brute_code": brute_code,
     }
+    if ctx.checker_code:
+        payload["note"] = ("Bài có nhiều output đúng; kết quả được chấm bằng checker dưới đây, "
+                           "hai output khác nhau vẫn có thể cùng đúng.")
+        payload["checker_code"] = ctx.checker_code
     data = ctx.ask(ARBITER_SYSTEM, json.dumps(payload, ensure_ascii=False), temperature=0.1)
     return (str(data.get("wrong") or "").strip(), str(data.get("solution_code") or ""),
             str(data.get("brute_code") or ""), str(data.get("analysis") or "")[:300])
@@ -596,11 +806,12 @@ def _pipeline(ctx: _Context) -> tuple[ProblemPackage, VerificationReport, bytes 
         report.add("Ví dụ trong đề", "warn", "Không tách được ví dụ (cần #### **Input** / #### **Output** + code block).")
     ctx.tests = [_Test(inp, "sample", expected=out) for inp, out in samples]
 
-    ctx.log("Đang sinh validator, brute, generator (4 lời gọi song song)...")
-    cases, validators, brute_code, generator = _ask_artifacts(ctx)
+    ctx.log("Đang sinh validator, brute, generator, cách chấm (5 lời gọi song song)...")
+    cases, validators, brute_code, generator, checker_info = _ask_artifacts(ctx)
 
     ctx.log("Đang chọn validator tốt nhất...")
     validator_cmd, validator_code = _select_validator(ctx, cases, validators, samples)
+    _setup_checker(ctx, checker_info, std_code, validator_cmd, samples)
 
     ctx.log("Đang sinh và lọc test theo 4 chiến lược...")
     kept = _generate_inputs(ctx, generator, validator_cmd)
@@ -659,9 +870,7 @@ def _pipeline(ctx: _Context) -> tuple[ProblemPackage, VerificationReport, bytes 
             brute_code = new_brute
 
     sample_tests = [t for t in ctx.tests if t.expected is not None]
-    report.samples_passed = sum(
-        1 for t in sample_tests if t.std and t.std.status == "ok" and outputs_match(t.expected or "", t.std.stdout)
-    )
+    report.samples_passed = sum(1 for t in sample_tests if t.sample_ok)
     if samples:
         report.add("Ví dụ trong đề", "ok" if report.samples_passed == len(samples) else "fail",
                    f"std đúng {report.samples_passed}/{len(samples)} ví dụ")
@@ -680,31 +889,15 @@ def _pipeline(ctx: _Context) -> tuple[ProblemPackage, VerificationReport, bytes 
                    f"Khớp {report.brute_compared} test (brute quá giờ ở {report.brute_timeouts} test lớn)"
                    + ("" if status == "ok" else "; quá ít test được đối chiếu"))
 
-    # Thời gian đo lúc chạy song song (cùng brute) bị nhiễu: đo lại tuần tự trên các test lớn nhất.
-    limit = ctx.options.time_limit_ms / 1000
-    heaviest = sorted((t for t in ctx.tests if t.std and t.std.status == "ok"),
-                      key=lambda t: (t.std.seconds, len(t.input)), reverse=True)[:5]  # type: ignore[union-attr]
-    for test in heaviest:
-        rerun = run_program(std_cmd, test.input, max(5.0, 3 * limit), ctx.work)
-        if rerun.status == "ok":
-            test.std.seconds = rerun.seconds  # type: ignore[union-attr]
-    times = [t.std.seconds for t in ctx.tests if t.std and t.std.status == "ok"]
-    report.std_max_seconds = round(max(times, default=0.0), 3)
-    report.std_slow_tests = sum(1 for s in times if s > limit)
-    std_tle = sum(1 for t in ctx.tests if t.std and t.std.status == "tle")
-    report.add(
-        "Thời gian chạy std", "ok" if not report.std_slow_tests and not std_tle else "warn",
-        f"Lâu nhất {report.std_max_seconds:.2f}s / TL {limit:.2f}s (đo trên máy này"
-        + (f"; {report.std_slow_tests} test vượt TL" if report.std_slow_tests else "")
-        + (f"; {std_tle} test quá {max(5.0, 3 * limit):.0f}s" if std_tle else "") + ")",
-    )
-
+    _measure_std(ctx, std_cmd)
     targeted_code = None
     if not failures:
         try:
             targeted_code = _mutation_stage(ctx, std_code, std_cmd, brute_cmd, validator_cmd)
         except GenerationError as exc:  # bước bổ sung: lỗi API không làm hỏng kết quả đã kiểm chứng
             report.add("Độ mạnh bộ test (mutation)", "warn", f"Bỏ qua do lỗi API: {exc}")
+        _measure_std(ctx, std_cmd)  # có thể đã thêm test nhắm mục tiêu
+    _time_limit_stage(ctx)
 
     final = _select_final(ctx, ctx.options.test_count)
     report.final_tests = len(final)
@@ -735,6 +928,7 @@ def _pipeline(ctx: _Context) -> tuple[ProblemPackage, VerificationReport, bytes 
         "brute_code": brute_code.strip(),
         "validator_code": validator_code.strip(),
         "test_generator_code": generator.strip(),
+        "checker_code": ctx.checker_code.strip(),
     })
     tests_zip = _zip_tests(final, ctx.problem_code) if final else None
     return updated, report, tests_zip

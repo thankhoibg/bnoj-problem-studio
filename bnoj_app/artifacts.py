@@ -86,6 +86,7 @@ def build_source_zip(package: ProblemPackage, problem_code: str, tests_zip: byte
             ("brute.py", package.brute_code),
             ("validator.py", package.validator_code),
             ("gen_tests.py", package.test_generator_code),
+            ("checker.py", package.checker_code),
         ):
             if code.strip():
                 archive.writestr(f"{problem_code}/verify/{name}", code)

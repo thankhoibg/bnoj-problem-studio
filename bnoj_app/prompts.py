@@ -41,7 +41,7 @@ def build_user_prompt(
     payload = {
         "idea": idea.strip(),
         "problem_code": problem_code,
-        "options": options.model_dump(),
+        "options": options.model_dump(exclude={"auto_verify"}),
     }
     intro = "Tạo gói bài theo đặc tả sau"
     if image_count:

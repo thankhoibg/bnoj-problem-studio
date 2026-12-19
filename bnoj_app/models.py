@@ -12,6 +12,8 @@ class GenerationOptions(BaseModel):
     memory_limit_mb: int = Field(default=256, ge=16, le=1024)
     seed: int = 2026
     extra_requirements: str = ""
+    # Không gửi lên API: chỉ điều khiển việc tự chạy kiểm chứng sau khi sinh.
+    auto_verify: bool = False
 
 
 class ProblemPackage(BaseModel):
@@ -24,6 +26,7 @@ class ProblemPackage(BaseModel):
     brute_code: str = ""
     validator_code: str = ""
     test_generator_code: str = ""
+    checker_code: str = ""
 
     @field_validator("statement_markdown")
     @classmethod

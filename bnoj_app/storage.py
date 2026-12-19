@@ -159,7 +159,11 @@ def list_jobs(limit: int = 100) -> list[dict[str, Any]]:
     with _connect() as db:
         rows = db.execute(
             """SELECT j.*, COUNT(r.id) AS revision_count,
-                      (SELECT COUNT(*) FROM job_images i WHERE i.job_id=j.id) AS image_count
+                      (SELECT COUNT(*) FROM job_images i WHERE i.job_id=j.id) AS image_count,
+                      (SELECT v.status FROM verifications v WHERE v.job_id=j.id
+                       ORDER BY v.id DESC LIMIT 1) AS verify_status,
+                      (SELECT v.verdict FROM verifications v WHERE v.job_id=j.id
+                       ORDER BY v.id DESC LIMIT 1) AS verify_verdict
                FROM jobs j LEFT JOIN revisions r ON r.job_id=j.id
                GROUP BY j.id ORDER BY j.created_at DESC LIMIT ?""",
             (limit,),
@@ -256,3 +260,14 @@ def verification_for_revision(revision_id: int) -> dict[str, Any] | None:
             (revision_id,),
         ).fetchone()
     return dict(row) if row else None
+
+
+def set_job_options(job_id: str, options: GenerationOptions) -> None:
+    """Cập nhật cấu hình bài (ví dụ áp dụng time limit đề xuất sau khi kiểm chứng)."""
+    with _connect() as db:
+        cursor = db.execute(
+            "UPDATE jobs SET options_json=?, updated_at=? WHERE id=?",
+            (options.model_dump_json(), _now(), job_id),
+        )
+        if cursor.rowcount == 0:
+            raise KeyError(job_id)

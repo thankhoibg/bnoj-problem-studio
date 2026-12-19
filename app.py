@@ -19,7 +19,7 @@ from bnoj_app.models import GenerationOptions, ProblemPackage, parse_pages, vali
 from bnoj_app.prompts import build_split_idea
 from bnoj_app.storage import (
     add_revision, get_job, get_job_images, get_options, get_revision, get_revisions, init_db,
-    latest_verification, list_jobs, set_problem_code, verification_for_revision,
+    latest_verification, list_jobs, set_job_options, set_problem_code, verification_for_revision,
 )
 from bnoj_app.runner import find_cpp_compiler
 
@@ -66,6 +66,25 @@ def status_text(status: str) -> str:
     }.get(status, status)
 
 
+def verify_badge(job: dict) -> str:
+    """Nhãn ngắn về lần kiểm chứng gần nhất của một bài."""
+    status, verdict = job.get("verify_status"), job.get("verify_verdict")
+    if not status:
+        return ""
+    if status in ("queued", "running"):
+        return "🧪 đang kiểm chứng"
+    if status == "failed":
+        return "🧪 lỗi kiểm chứng"
+    return "🧪 " + {"passed": "đạt", "warning": "đạt + cảnh báo", "failed": "không đạt"}.get(verdict or "", "?")
+
+
+HAS_COMPILER = bool(find_cpp_compiler())
+AUTO_VERIFY_HELP = (
+    "Sau khi sinh xong, tự chạy pipeline kiểm chứng kiểu AutoCode (validator, test 4 chiến lược, đối chiếu "
+    "với lời giải trâu, mutation, time limit). Thêm khoảng 3–8 phút và vài cent mỗi bài. Cần g++."
+)
+
+
 def load_editor(revision_id: int, package: ProblemPackage) -> None:
     if st.session_state.get("loaded_revision") == revision_id:
         return
@@ -80,6 +99,7 @@ def load_editor(revision_id: int, package: ProblemPackage) -> None:
         "brute_code": package.brute_code,
         "validator_code": package.validator_code,
         "test_generator_code": package.test_generator_code,
+        "checker_code": package.checker_code,
     }
 
 
@@ -126,6 +146,9 @@ if page == PAGE_CREATE:
             time_limit = st.number_input("Time limit (ms)", 100, 10000, 1000, step=100)
             memory_limit = st.number_input("Memory limit (MB)", 16, 1024, 256, step=16)
         extra = st.text_area("Yêu cầu bổ sung", height=70)
+        auto_verify = st.checkbox(
+            "🧪 Tự kiểm chứng sau khi sinh", value=HAS_COMPILER, disabled=not HAS_COMPILER, help=AUTO_VERIFY_HELP,
+        )
         submitted = st.form_submit_button("➕ Thêm vào hàng đợi", type="primary", use_container_width=True)
     if submitted:
         try:
@@ -139,7 +162,7 @@ if page == PAGE_CREATE:
             options = GenerationOptions(
                 difficulty=difficulty, test_count=int(test_count), seed=int(seed),
                 time_limit_ms=int(time_limit), memory_limit_mb=int(memory_limit),
-                extra_requirements=extra,
+                extra_requirements=extra, auto_verify=bool(auto_verify and HAS_COMPILER),
             )
             job_id = submit_generation(
                 idea, code, options, effective_key, base_url, model, images
@@ -157,7 +180,8 @@ if page == PAGE_CREATE:
         st.caption("Chưa có truy vấn nào.")
     for job in recent:
         image_note = f" · 🖼️ {job['image_count']} ảnh" if job["image_count"] else ""
-        st.write(f"**{job['problem_code']}** · {status_text(job['status'])} · {job['revision_count']} phiên bản{image_note} · `{job['id']}`")
+        badge = f" · {verify_badge(job)}" if verify_badge(job) else ""
+        st.write(f"**{job['problem_code']}** · {status_text(job['status'])}{badge} · {job['revision_count']} phiên bản{image_note} · `{job['id']}`")
 
 elif page == PAGE_SPLIT:
     import pandas as pd
@@ -243,6 +267,10 @@ elif page == PAGE_SPLIT:
         with c3:
             split_ml = st.number_input("Memory limit mặc định (MB)", 16, 1024, 256, step=16, key="split_ml")
         split_extra = st.text_area("Yêu cầu bổ sung (áp dụng cho mọi bài)", height=70, key="split_extra")
+        split_verify = st.checkbox(
+            "🧪 Tự kiểm chứng từng bài sau khi sinh", value=HAS_COMPILER, disabled=not HAS_COMPILER,
+            help=AUTO_VERIFY_HELP, key="split_verify",
+        )
 
         chosen = edited[edited["Chọn"].fillna(False).astype(bool)]
         submit_cols = st.columns([3, 1])
@@ -270,7 +298,7 @@ elif page == PAGE_SPLIT:
                             difficulty=split_difficulty, test_count=int(split_tests), seed=int(split_seed),
                             time_limit_ms=int(split_tl if pd.isna(tl) else tl),
                             memory_limit_mb=int(split_ml if pd.isna(ml) else ml),
-                            extra_requirements=split_extra,
+                            extra_requirements=split_extra, auto_verify=bool(split_verify and HAS_COMPILER),
                         )
                     except ValueError as exc:
                         raise ValueError(f"{label}: {exc}") from exc
@@ -311,7 +339,8 @@ else:
         st.stop()
 
     labels = {
-        job["id"]: f"{job['problem_code']}{' 🖼️' if job['image_count'] else ''} — {status_text(job['status'])} — {job['created_at'][:19]}"
+        job["id"]: (f"{job['problem_code']}{' 🖼️' if job['image_count'] else ''} — {status_text(job['status'])}"
+                    + (f" — {verify_badge(job)}" if verify_badge(job) else "") + f" — {job['created_at'][:19]}")
         for job in visible
     }
     selected_job_id = st.selectbox("Chọn lần chạy", list(labels), format_func=labels.get)
@@ -382,6 +411,7 @@ else:
             ("test_generator_code", "Generator test 4 chiến lược (từ kiểm chứng)"),
             ("validator_code", "Validator được chọn"),
             ("brute_code", "Lời giải trâu (brute)"),
+            ("checker_code", "Checker (bài nhiều đáp án)"),
         ):
             if verify_files.get(field_name):
                 with st.expander(label):
@@ -487,6 +517,14 @@ else:
                 st.markdown(f"{STAGE_ICON.get(stage['status'], '•')} **{stage['name']}** — {stage['detail']}")
             for repair in report.get("repairs", []):
                 st.markdown(f"🔧 {repair}")
+            recommended_tl = report.get("recommended_time_limit_ms") or 0
+            if recommended_tl and recommended_tl != options.time_limit_ms:
+                tl_col, tl_button_col = st.columns([3, 1], vertical_alignment="center")
+                tl_col.markdown(f"⏱️ TL đang đặt **{options.time_limit_ms} ms**, TL đề xuất **{recommended_tl} ms** "
+                                "(2.5 × thời gian std lâu nhất, đo trên máy này).")
+                if tl_button_col.button("Áp dụng TL đề xuất", use_container_width=True):
+                    set_job_options(selected_job_id, options.model_copy(update={"time_limit_ms": recommended_tl}))
+                    st.rerun()
             if verification["result_revision_id"]:
                 st.caption(f"Đã lưu thành revision ID {verification['result_revision_id']} — chọn ở ô Phiên bản "
                            "để xem lời giải đã sửa, brute, validator, generator và tải bộ test đã kiểm chứng.")
