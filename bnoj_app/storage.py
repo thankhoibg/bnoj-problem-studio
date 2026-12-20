@@ -65,6 +65,16 @@ def init_db() -> None:
                 data BLOB NOT NULL,
                 PRIMARY KEY (job_id, position)
             );
+            CREATE TABLE IF NOT EXISTS themis_checkers (
+                revision_id INTEGER NOT NULL,
+                fingerprint TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                source TEXT NOT NULL,
+                exe BLOB NOT NULL,
+                summary TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (revision_id, fingerprint)
+            );
             CREATE TABLE IF NOT EXISTS verifications (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 job_id TEXT NOT NULL REFERENCES jobs(id) ON DELETE CASCADE,
@@ -264,6 +274,23 @@ def verification_for_revision(revision_id: int) -> dict[str, Any] | None:
             (revision_id,),
         ).fetchone()
     return dict(row) if row else None
+
+
+def get_themis_checker(revision_id: int, fingerprint: str) -> dict[str, Any] | None:
+    """Checker C++ cho Themis đã tạo và kiểm tra cho đúng phiên bản + bộ test này (nếu có)."""
+    with _connect() as db:
+        row = db.execute(
+            "SELECT * FROM themis_checkers WHERE revision_id=? AND fingerprint=?", (revision_id, fingerprint)
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def save_themis_checker(revision_id: int, fingerprint: str, kind: str, source: str, exe: bytes, summary: str) -> None:
+    with _connect() as db:
+        db.execute(
+            "INSERT OR REPLACE INTO themis_checkers VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (revision_id, fingerprint, kind, source, exe, summary, _now()),
+        )
 
 
 def set_job_options(job_id: str, options: GenerationOptions) -> None:

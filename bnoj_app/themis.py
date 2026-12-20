@@ -7,6 +7,8 @@ Cấu trúc (theo contest Themis thật):
       Problem/<MÃ>/001/<MÃ>.inp, <MÃ>.out
       Problem/<MÃ>/002/...
       Participant/Unverified-Jury/<MÃ>.cpp
+      Problem/<MÃ>/Check<MÃ>.exe         chỉ với bài cần checker riêng (trình chấm C7External)
+      Checkers/                          mã nguồn checker + header để biên dịch lại
 """
 from __future__ import annotations
 
@@ -19,12 +21,20 @@ from pathlib import Path, PurePosixPath
 from xml.sax.saxutils import quoteattr
 
 from .models import validate_problem_code
+from .themis_checker import THEMIS_EVALUATOR, ThemisChecker, vendor_files
 
 PROBLEM_DIR = "Problem"
 PARTICIPANT_DIR = "Participant"
 JURY_DIR = "Unverified-Jury"
 DEFAULT_EVALUATOR = "C1LinesWordsIgnoreCase.dll"
 DEFAULT_POINTS = 4.0
+CHECKER_DIR = "Checkers"
+CHECKER_README = (
+    "Checker rieng cho cac bai co nhieu dap an dung / output so thuc (trinh cham C7External cua Themis).\r\n"
+    "File Check<MA>.exe da duoc dat san trong Problem/<MA>/. Bien dich lai neu sua ma nguon:\r\n"
+    "  g++ -std=c++17 -O2 -DTHEMIS -static -I. Check<MA>.cpp -o Check<MA>.exe\r\n"
+    "Bien dich khong co -DTHEMIS se duoc checker testlib thuong (argv: input output answer).\r\n"
+)
 _CONTEST_NAME_RE = re.compile(r'^[^<>:"/\\|?*\x00-\x1f]{1,80}$')
 
 
@@ -36,6 +46,7 @@ class ThemisProblem:
     time_limit_ms: int = 1000
     memory_limit_mb: int = 256
     points: float = DEFAULT_POINTS
+    checker: ThemisChecker | None = None
 
 
 def validate_contest_name(name: str) -> str:
@@ -146,7 +157,14 @@ def build_contest(
         if problem.points <= 0:
             raise ValueError(f"Điểm của bài {code} phải lớn hơn 0.")
         base = f"{PROBLEM_DIR}/{code}"
-        files[f"{base}/Settings.cfg"] = encode_settings(settings_xml(problem, file_io, evaluator))
+        problem_evaluator = THEMIS_EVALUATOR if problem.checker else evaluator
+        files[f"{base}/Settings.cfg"] = encode_settings(settings_xml(problem, file_io, problem_evaluator))
+        if problem.checker:
+            files[f"{base}/Check{code}.exe"] = problem.checker.exe
+            files[f"{CHECKER_DIR}/Check{code}.cpp"] = problem.checker.source.encode("utf-8")
+            for name, data in vendor_files().items():
+                files[f"{CHECKER_DIR}/{name}"] = data
+            files[f"{CHECKER_DIR}/README.txt"] = CHECKER_README.encode("utf-8")
         for index, (inp, out) in enumerate(problem.tests, start=1):
             files[f"{base}/{index:03d}/{code}.inp"] = inp
             files[f"{base}/{index:03d}/{code}.out"] = out
