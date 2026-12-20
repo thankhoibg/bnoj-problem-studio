@@ -4,9 +4,11 @@ from dotenv import load_dotenv
 import streamlit as st
 
 import json
+import os
 
 from bnoj_app.artifacts import GeneratorError, build_source_zip, retarget_tests_zip, run_generator
 from bnoj_app.deepseek import (
+    call_json,
     FIELD_LABELS, GenerationError, ensure_vision_model, load_api_config, refine_package,
     split_files, split_problem_set,
 )
@@ -19,9 +21,15 @@ from bnoj_app.models import GenerationOptions, ProblemPackage, parse_pages, vali
 from bnoj_app.prompts import build_split_idea
 from bnoj_app.storage import (
     add_revision, get_job, get_job_images, get_options, get_revision, get_revisions, init_db,
-    latest_verification, list_jobs, set_job_options, set_problem_code, verification_for_revision,
+    get_themis_checker, latest_verification, list_jobs, save_themis_checker, set_job_options, set_problem_code,
+    verification_for_revision,
 )
 from bnoj_app.runner import find_cpp_compiler
+from bnoj_app.themis import (
+    DEFAULT_EVALUATOR, DEFAULT_POINTS, JURY_DIR, ThemisProblem, build_contest, tests_from_zip,
+    write_contest, zip_contest,
+)
+from bnoj_app.themis_checker import CheckerBuildError, ThemisChecker, build_themis_checker, fingerprint
 
 PAGE_CREATE = "Tạo truy vấn"
 MODE_SINGLE = "Một bài"
@@ -29,6 +37,7 @@ MODE_MULTI = "Nhiều bài cùng lúc (nhiều file / bộ đề)"
 GROUP_PER_FILE = "Mỗi file là một đề riêng (file có thể chứa 1 hoặc nhiều bài)"
 GROUP_ONE_SET = "Tất cả file là các trang của cùng một bộ đề (theo thứ tự tải lên)"
 PAGE_HISTORY = "Lịch sử kết quả"
+PAGE_THEMIS = "Tạo contest Themis"
 
 
 load_dotenv()
@@ -49,7 +58,7 @@ st.title("🧩 BNOJ Problem Studio")
 st.caption("Tạo nhiều bài song song, lưu lịch sử và tinh chỉnh từng phần với ít token.")
 
 with st.sidebar:
-    page = st.radio("Điều hướng", [PAGE_CREATE, PAGE_HISTORY])
+    page = st.radio("Điều hướng", [PAGE_CREATE, PAGE_HISTORY, PAGE_THEMIS])
     st.header("Cấu hình DeepSeek")
     base_url = st.text_input("Base URL", value=default_base_url)
     model = st.text_input(
@@ -351,6 +360,165 @@ elif page == PAGE_CREATE:
             st.session_state.pop("split", None)
             st.session_state.pop("split_editor", None)
             st.rerun()
+
+elif page == PAGE_THEMIS:
+    import datetime
+    from pathlib import Path
+
+    import pandas as pd
+
+    st.subheader("Tạo contest Themis")
+    st.info(
+        "Chọn các bài đã sinh, app tạo folder contest đúng cấu trúc Themis: Problem/<MÃ>/ (Settings.cfg và "
+        f"các test 001, 002...) và Participant/{JURY_DIR}/ chứa lời giải từng bài. Bài đã kiểm chứng dùng bộ "
+        "test đã kiểm chứng; bài chưa kiểm chứng sẽ chạy generator của phiên bản mới nhất khi tạo contest."
+    )
+    rows = []
+    for job in list_jobs(500):
+        if job["status"] != "completed" or not job["revision_count"]:
+            continue
+        latest = get_revisions(job["id"])[0]
+        verified = verification_for_revision(int(latest["id"]))
+        job_options = get_options(job["id"])
+        report = json.loads(verified["report_json"]) if verified and verified.get("report_json") else {}
+        has_verified_tests = bool(verified and verified["tests_zip"])
+        rows.append({
+            "Chọn": False,
+            "Mã bài": job["problem_code"],
+            "Phiên bản": latest["version"],
+            "Kiểm chứng": verify_badge(job) or "—",
+            "Nguồn test": (f"🧪 Đã kiểm chứng ({report.get('final_tests', '?')} test)" if has_verified_tests
+                           else f"⚙️ Generator ({job_options.test_count} test)"),
+            "TL (ms)": job_options.time_limit_ms,
+            "ML (MB)": job_options.memory_limit_mb,
+            "Điểm": DEFAULT_POINTS,
+            "Tạo lúc": job["created_at"][:16],
+            "_job": job["id"],
+            "_revision": int(latest["id"]),
+            "_output_kind": report.get("output_kind") or ("custom" if verified is None and
+                                                          get_revision(int(latest["id"]))[1].checker_code.strip()
+                                                          else ""),
+        })
+    if not rows:
+        st.caption("Chưa có bài nào sinh xong.")
+        st.stop()
+    table = pd.DataFrame(rows)
+    edited = st.data_editor(
+        table, key="themis_editor", use_container_width=True, hide_index=True,
+        column_order=["Chọn", "Mã bài", "Phiên bản", "Kiểm chứng", "Nguồn test", "TL (ms)", "ML (MB)", "Điểm",
+                      "Tạo lúc"],
+        disabled=["Mã bài", "Phiên bản", "Kiểm chứng", "Nguồn test", "Tạo lúc"],
+        column_config={
+            "Chọn": st.column_config.CheckboxColumn(width="small"),
+            "TL (ms)": st.column_config.NumberColumn(min_value=100, max_value=10000, step=100, width="small"),
+            "ML (MB)": st.column_config.NumberColumn(min_value=16, max_value=4096, step=16, width="small"),
+            "Điểm": st.column_config.NumberColumn(
+                min_value=0.01, max_value=1000, step=0.5, width="small",
+                help="Tổng điểm của bài; điểm mỗi test = Điểm / số test.",
+            ),
+        },
+    )
+    chosen = edited[edited["Chọn"].fillna(False).astype(bool)]
+
+    default_parent = os.getenv("BNOJ_THEMIS_DIR") or str(Path("generated") / "themis")
+    name_col, dir_col = st.columns([1, 2])
+    contest_name = name_col.text_input("Tên contest", value=f"Contest_{datetime.date.today():%Y%m%d}")
+    parent_dir = dir_col.text_input(
+        "Thư mục chứa contest", value=default_parent,
+        help="Contest được tạo ở <thư mục này>/<tên contest>. Đặt BNOJ_THEMIS_DIR trong .env để đổi mặc định.",
+    )
+    io_col, eval_col = st.columns([1, 2])
+    file_io = io_col.checkbox(
+        "Đọc/ghi file <MÃ>.INP / <MÃ>.OUT", value=True,
+        help="Như các kỳ thi HSG. Lời giải Jury được tự thêm freopen (chỉ khi có file input). "
+             "Bỏ chọn để dùng stdin/stdout.",
+    )
+    evaluator = eval_col.text_input("Trình chấm (EvaluatorName)", value=DEFAULT_EVALUATOR)
+    special = chosen[chosen["_output_kind"].isin(["float", "custom"])]
+    make_checkers = True
+    if not special.empty:
+        make_checkers = st.checkbox(
+            "🧩 Tạo checker riêng cho bài " + ", ".join(special["Mã bài"]) + " (trình chấm C7External)",
+            value=True,
+            help="Bài có nhiều đáp án đúng hoặc output số thực. AI chuyển checker Python đã kiểm chứng sang C++ "
+                 "(testlib, giao thức Themis); bản C++ phải cho cùng kết luận với checker Python trên mọi test và "
+                 "các output bị làm hỏng, rồi được biên dịch thành Check<MÃ>.exe. Cần g++ và API key; kết quả "
+                 "được lưu lại để lần sau không phải tạo lại.",
+        )
+        if not make_checkers:
+            st.warning("Không có checker riêng, trình chấm so từng dòng/từ của Themis sẽ chấm sai các bài này.")
+
+    if st.button(f"🏗️ Tạo contest với {len(chosen)} bài đã chọn", type="primary", disabled=chosen.empty):
+        try:
+            problems = []
+            progress = st.progress(0.0, text="Đang chuẩn bị test...")
+            for index, row in enumerate(chosen.to_dict("records"), start=1):
+                found = get_revision(int(row["_revision"]))
+                if not found:
+                    raise ValueError(f"Không tìm thấy phiên bản của bài {row['Mã bài']}.")
+                _, package = found
+                code = row["Mã bài"]
+                verified = verification_for_revision(int(row["_revision"]))
+                if verified and verified["tests_zip"]:
+                    tests_zip = verified["tests_zip"]
+                else:
+                    job_options = get_options(row["_job"])
+                    progress.progress((index - 1) / len(chosen), text=f"Đang chạy generator bài {code}...")
+                    try:
+                        tests_zip = run_generator(package.generator_code, code, job_options.test_count,
+                                                  job_options.seed)
+                    except GeneratorError as exc:
+                        raise ValueError(f"Generator bài {code} lỗi: {exc}") from exc
+                tests = tests_from_zip(tests_zip)
+                checker = None
+                kind = row["_output_kind"]
+                if make_checkers and kind in ("float", "custom"):
+                    report = json.loads(verified["report_json"]) if verified and verified.get("report_json") else {}
+                    epsilon = float(report.get("epsilon") or 1e-6)
+                    text_tests = [(i.decode("utf-8", "replace"), o.decode("utf-8", "replace")) for i, o in tests]
+                    key = fingerprint(kind, epsilon, package.checker_code, text_tests)
+                    cached = get_themis_checker(int(row["_revision"]), key)
+                    if cached:
+                        checker = ThemisChecker(cached["kind"], cached["source"], cached["exe"], cached["summary"])
+                    else:
+                        step = (index - 1) / len(chosen)
+                        try:
+                            checker = build_themis_checker(
+                                code, kind, text_tests, epsilon=epsilon, python_checker=package.checker_code,
+                                statement=package.statement_markdown,
+                                llm=(lambda system, user, **kw: call_json(system, user, effective_key, base_url,
+                                                                          model, **kw)) if effective_key else None,
+                                progress=lambda message, step=step: progress.progress(step, text=message),
+                            )
+                        except CheckerBuildError as exc:
+                            raise ValueError(f"Chưa tạo được checker cho bài {code}: {exc}") from exc
+                        save_themis_checker(int(row["_revision"]), key, checker.kind, checker.source, checker.exe,
+                                            checker.summary)
+                problems.append(ThemisProblem(
+                    code=code, solution_code=package.solution_code, tests=tests,
+                    time_limit_ms=int(row["TL (ms)"]), memory_limit_mb=int(row["ML (MB)"]),
+                    points=float(row["Điểm"]), checker=checker,
+                ))
+                progress.progress(index / len(chosen), text=f"Đã chuẩn bị bài {code}")
+            files = build_contest(problems, file_io=file_io, evaluator=evaluator.strip() or DEFAULT_EVALUATOR)
+            target = write_contest(files, parent_dir, contest_name)
+            st.session_state.themis_result = {
+                "path": str(target), "name": target.name, "zip": zip_contest(files, target.name),
+                "summary": [(p.code, len(p.tests), p.points) for p in problems],
+                "checkers": [(p.code, p.checker.summary) for p in problems if p.checker],
+            }
+        except ValueError as exc:
+            st.error(str(exc))
+        except OSError as exc:
+            st.error(f"Không ghi được folder contest: {exc}")
+    if result := st.session_state.get("themis_result"):
+        st.success(f"Đã tạo contest tại: {result['path']}")
+        st.write(" · ".join(f"**{code}**: {count} test, {points:g} điểm" for code, count, points in result["summary"]))
+        for code, summary in result.get("checkers", []):
+            st.info(f"🧩 **Check{code}.exe** (C7External): {summary}")
+        st.download_button(
+            "⬇️ Tải contest dạng ZIP", result["zip"], file_name=f"{result['name']}.zip", mime="application/zip",
+        )
 
 else:
     jobs = list_jobs()
