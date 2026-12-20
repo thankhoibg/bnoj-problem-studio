@@ -243,3 +243,43 @@ def test_truncated_response_reports_clearly():
     response = SimpleNamespace(choices=[SimpleNamespace(finish_reason="length", message=SimpleNamespace(content='{"a": "'))])
     with pytest.raises(GenerationError, match="giới hạn token"):
         _content_of(response)
+
+
+def test_load_files_keeps_file_boundaries():
+    from bnoj_app.images import load_files
+
+    groups = load_files([("bai1.pdf", _make_pdf(2)), ("bai2.png", PNG_1x1)])
+    assert [(name, len(pages)) for name, pages in groups] == [("bai1.pdf", 2), ("bai2.png", 1)]
+    with pytest.raises(ValueError):
+        load_files([])
+
+
+def test_split_files_per_file(monkeypatch):
+    from bnoj_app import deepseek
+    from bnoj_app.images import load_image
+    from bnoj_app.models import DetectedProblem
+
+    def fake_split(pages, key, url, model, hint=""):
+        if len(pages) == 3:  # file chứa 2 bài, có mã trong đề
+            return [
+                DetectedProblem(problem_code="ROADS", code_from_document=True, pages=[1, 2]),
+                DetectedProblem(problem_code="SEA", code_from_document=True, pages=[3]),
+            ], {"prompt_tokens": 10, "completion_tokens": 5}
+        if len(pages) == 2:
+            raise deepseek.GenerationError("hỏng")
+        return [DetectedProblem(problem_code="BAI1", pages=[1])], {"prompt_tokens": 1, "completion_tokens": 1}
+
+    monkeypatch.setattr(deepseek, "split_problem_set", fake_split)
+    img = load_image(PNG_1x1)
+    groups = [("de-chung.pdf", [img] * 3), ("tong chu so.png", [img]), ("loi.pdf", [img] * 2), ("roads.png", [img])]
+    problems, pages, usage, warnings = deepseek.split_files(groups, "key", "url", "deepseek-flash")
+    assert len(pages) == 7
+    assert [(p.problem_code, p.pages, p.source) for p in problems] == [
+        ("ROADS", [1, 2], "de-chung.pdf"),
+        ("SEA", [3], "de-chung.pdf"),
+        ("TONG_CHU_SO", [4], "tong chu so.png"),
+        ("LOI", [5, 6], "loi.pdf"),
+        ("ROADS_2", [7], "roads.png"),
+    ]
+    assert usage == {"prompt_tokens": 12, "completion_tokens": 7}
+    assert len(warnings) == 1 and "loi.pdf" in warnings[0]

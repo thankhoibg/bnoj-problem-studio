@@ -75,6 +75,7 @@ class DetectedProblem(BaseModel):
     summary: str = ""
     time_limit_ms: int | None = None
     memory_limit_mb: int | None = None
+    source: str = ""  # tên file chứa bài (khi tải nhiều file)
 
     @field_validator("pages")
     @classmethod

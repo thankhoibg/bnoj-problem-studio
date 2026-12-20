@@ -2,8 +2,8 @@
 
 Ứng dụng Streamlit biến một ý tưởng bài toán — dạng chữ hoặc ảnh chụp đề — thành gói bài BNOJ hoàn chỉnh bằng API DeepSeek:
 
-- nhận ảnh đề bài (PNG/JPEG/WebP/GIF, tối đa 12 ảnh) kèm hoặc thay cho mô tả chữ;
-- tách cả bộ đề (PDF hoặc nhiều ảnh) thành từng bài, tự điền mã bài đọc được trong đề;
+- nhận đề bài dạng ảnh (PNG/JPEG/WebP/GIF) hoặc PDF, tối đa 12 trang/ảnh mỗi bài, kèm hoặc thay cho mô tả chữ;
+- tải đề nhiều bài cùng lúc (nhiều file, mỗi file một hay nhiều bài) và tự tách thành từng bài, tự điền mã bài đọc được trong đề;
 - kiểm chứng kiểu AutoCode: validator, test 4 chiến lược, đối chiếu std với lời giải trâu, tự sửa khi lệch, đo độ mạnh bộ test bằng lời giải sai điển hình;
 - đề Markdown theo format BNOJ;
 - lời giải chuẩn C++17 và phần giải thích;
@@ -58,18 +58,23 @@ Không commit `.env` hoặc `secrets.toml`; cả hai đã được thêm vào `.
 
 ## Quy trình sử dụng
 
-1. Nhập ý tưởng và/hoặc tải ảnh đề bài, mã bài, số test và giới hạn, rồi bấm **Thêm vào hàng đợi**.
-   Với cả bộ đề: mở **Tách bộ đề (PDF/nhiều ảnh)**, tải file, bấm **Phân tích bộ đề**, sửa bảng (mã bài, trang, TL/ML) rồi đưa các bài đã chọn vào hàng đợi.
+1. Chế độ **Một bài**: nhập ý tưởng và/hoặc tải ảnh/PDF đề bài, mã bài, số test và giới hạn, rồi bấm **Thêm vào hàng đợi**.
+   Với đề nhiều bài: chọn chế độ **Nhiều bài cùng lúc**, tải các file, chọn cách nhóm file, bấm **Phân tích bộ đề**, sửa bảng (mã bài, trang, TL/ML) rồi đưa các bài đã chọn vào hàng đợi.
 2. Có thể nhập ngay các bài tiếp theo; app xử lý tối đa 3 truy vấn đồng thời.
 3. Mở **Lịch sử kết quả**, làm mới trạng thái và chọn một lần chạy để xem lại.
 4. Chỉnh trực tiếp rồi lưu phiên bản mới, hoặc chọn đúng các phần cần AI sửa.
 5. Đọc lại generator, chạy tạo test và tải ZIP.
 
-## Tách bộ đề nhiều bài
+## Tải đề nhiều bài cùng lúc
 
-PDF được render thành ảnh JPEG ngay trên máy (thư viện `pypdfium2`, không cần cài thêm phần mềm), tối đa 40 trang mỗi lần. Ảnh và PDF được ghép theo đúng thứ tự tải lên, đánh số trang từ 1.
+PDF được render thành ảnh JPEG ngay trên máy (thư viện `pypdfium2`, không cần cài thêm phần mềm), tối đa 40 trang mỗi file. Có hai cách nhóm file:
 
-Bước phân tích chỉ gọi API **một lần** với tất cả các trang (mỗi trang tối đa ~1024 token input) và chỉ nhận về danh sách bài ngắn gọn: mã bài, tiêu đề, các trang liên quan, tóm tắt, TL/ML nếu đề có ghi. Cột *Nguồn mã* cho biết mã được đọc từ đề (📄) hay do AI tự đặt (🤖). Mã sai ký tự được chuẩn hóa, mã trùng được thêm hậu tố.
+- **Mỗi file là một đề riêng** (mặc định, tối đa 30 file, tổng 120 trang): mỗi file được phân tích riêng và song song (tối đa 4 lời gọi cùng lúc), nên file chỉ có một bài và file chứa nhiều bài đều được xử lý đúng. Nếu đề không ghi mã bài, mã lấy theo tên file (`tong chu so.png` → `TONG_CHU_SO`; file nhiều bài → `TEN_1`, `TEN_2`...). File nào phân tích lỗi thì cả file được coi là một bài và có cảnh báo. Cột *File* cho biết bài nằm ở file nào.
+- **Tất cả file là các trang của cùng một bộ đề**: dùng khi một bộ đề được chụp thành nhiều ảnh hoặc một bài trải trên nhiều file. Các file được ghép theo đúng thứ tự tải lên (tối đa 40 trang).
+
+Trong bảng, số trang được đánh liên tục qua mọi file, bắt đầu từ 1 (xem số trang dưới mỗi ảnh xem trước).
+
+Mỗi lời gọi phân tích gửi tất cả các trang của file (hoặc của bộ đề) (mỗi trang tối đa ~1024 token input) và chỉ nhận về danh sách bài ngắn gọn: mã bài, tiêu đề, các trang liên quan, tóm tắt, TL/ML nếu đề có ghi. Cột *Nguồn mã* cho biết mã được đọc từ đề (📄) hay do AI tự đặt (🤖). Mã sai ký tự được chuẩn hóa, mã trùng được thêm hậu tố.
 
 Khi đưa vào hàng đợi, mỗi bài là một job riêng và chỉ gửi kèm các trang của bài đó. Mã bài vẫn sửa được về sau trong **Lịch sử kết quả** (nút **Đổi mã bài**); tên file test và ZIP dùng mã mới.
 
