@@ -8,11 +8,11 @@ import json
 from bnoj_app.artifacts import GeneratorError, build_source_zip, retarget_tests_zip, run_generator
 from bnoj_app.deepseek import (
     FIELD_LABELS, GenerationError, ensure_vision_model, load_api_config, refine_package,
-    split_problem_set,
+    split_files, split_problem_set,
 )
 from bnoj_app.images import (
-    ACCEPTED_EXTENSIONS, DOCUMENT_EXTENSIONS, MAX_DOCUMENT_PAGES, MAX_IMAGES, load_document,
-    load_image, validate_images,
+    DOCUMENT_EXTENSIONS, MAX_BATCH_PAGES, MAX_DOCUMENT_PAGES, MAX_IMAGES, load_document, load_files,
+    validate_images,
 )
 from bnoj_app.jobs import submit_generation, submit_verification
 from bnoj_app.models import GenerationOptions, ProblemPackage, parse_pages, validate_problem_code
@@ -24,7 +24,10 @@ from bnoj_app.storage import (
 from bnoj_app.runner import find_cpp_compiler
 
 PAGE_CREATE = "Tạo truy vấn"
-PAGE_SPLIT = "Tách bộ đề (PDF/nhiều ảnh)"
+MODE_SINGLE = "Một bài"
+MODE_MULTI = "Nhiều bài cùng lúc (nhiều file / bộ đề)"
+GROUP_PER_FILE = "Mỗi file là một đề riêng (file có thể chứa 1 hoặc nhiều bài)"
+GROUP_ONE_SET = "Tất cả file là các trang của cùng một bộ đề (theo thứ tự tải lên)"
 PAGE_HISTORY = "Lịch sử kết quả"
 
 
@@ -46,7 +49,7 @@ st.title("🧩 BNOJ Problem Studio")
 st.caption("Tạo nhiều bài song song, lưu lịch sử và tinh chỉnh từng phần với ít token.")
 
 with st.sidebar:
-    page = st.radio("Điều hướng", [PAGE_CREATE, PAGE_SPLIT, PAGE_HISTORY])
+    page = st.radio("Điều hướng", [PAGE_CREATE, PAGE_HISTORY])
     st.header("Cấu hình DeepSeek")
     base_url = st.text_input("Base URL", value=default_base_url)
     model = st.text_input(
@@ -122,13 +125,17 @@ STAGE_ICON = {"ok": "✅", "warn": "⚠️", "fail": "❌"}
 
 if page == PAGE_CREATE:
     st.subheader("Tạo truy vấn mới")
+    create_mode = st.radio("Chế độ", [MODE_SINGLE, MODE_MULTI], horizontal=True, key="create_mode")
+
+if page == PAGE_CREATE and create_mode == MODE_SINGLE:
     st.info("Sau khi đưa vào hàng đợi, bạn có thể nhập bài tiếp theo ngay. Tối đa 3 truy vấn gọi API đồng thời.")
     with st.form("generation_form", clear_on_submit=False):
         uploads = st.file_uploader(
-            f"Ảnh đề bài (tùy chọn, tối đa {MAX_IMAGES} ảnh)",
-            type=ACCEPTED_EXTENSIONS, accept_multiple_files=True,
-            help="Ảnh chụp/scan đề, hình minh họa, bảng... Khi có ảnh, phần ý tưởng bên dưới có thể để trống "
-                 "hoặc dùng làm chỉ dẫn bổ sung.",
+            f"Đề bài dạng ảnh hoặc PDF (tùy chọn, tổng tối đa {MAX_IMAGES} trang/ảnh)",
+            type=DOCUMENT_EXTENSIONS, accept_multiple_files=True,
+            help="Ảnh chụp/scan đề, file PDF, hình minh họa, bảng... Mọi file ở đây thuộc CÙNG một bài; "
+                 "muốn tải đề nhiều bài hãy chọn chế độ 'Nhiều bài cùng lúc'. Khi có đề, phần ý tưởng "
+                 "bên dưới có thể để trống hoặc dùng làm chỉ dẫn bổ sung.",
         )
         idea = st.text_area(
             "Ý tưởng bài toán / chỉ dẫn bổ sung", height=180,
@@ -153,7 +160,7 @@ if page == PAGE_CREATE:
     if submitted:
         try:
             code = validate_problem_code(problem_code)
-            images = validate_images([load_image(f.getvalue(), f.name) for f in uploads or []])
+            images = validate_images(load_document([(f.name, f.getvalue()) for f in uploads])) if uploads else []
             if not images and len(idea.strip()) < 15:
                 raise ValueError("Mô tả ý tưởng cần ít nhất 15 ký tự (hoặc gửi kèm ảnh đề bài).")
             ensure_vision_model(model, images)
@@ -167,7 +174,7 @@ if page == PAGE_CREATE:
             job_id = submit_generation(
                 idea, code, options, effective_key, base_url, model, images
             )
-            suffix = f" kèm {len(images)} ảnh" if images else ""
+            suffix = f" kèm {len(images)} trang/ảnh" if images else ""
             st.success(f"Đã thêm truy vấn {code}{suffix} vào hàng đợi (ID: {job_id}). Bạn có thể tạo truy vấn tiếp theo.")
         except (ValueError, GenerationError) as exc:
             st.error(str(exc))
@@ -183,17 +190,23 @@ if page == PAGE_CREATE:
         badge = f" · {verify_badge(job)}" if verify_badge(job) else ""
         st.write(f"**{job['problem_code']}** · {status_text(job['status'])}{badge} · {job['revision_count']} phiên bản{image_note} · `{job['id']}`")
 
-elif page == PAGE_SPLIT:
+elif page == PAGE_CREATE:
     import pandas as pd
 
-    st.subheader("Tách bộ đề nhiều bài")
     st.info(
-        "Tải PDF hoặc nhiều ảnh của cả bộ đề. AI đọc một lần để liệt kê các bài, mã bài và trang của từng bài. "
+        "Tải nhiều file PDF/ảnh cùng lúc. AI đọc đề để liệt kê các bài, mã bài và trang của từng bài "
+        "(thường mỗi file một bài, nhưng một file chứa nhiều bài cũng được tự tách). "
         "Kiểm tra/sửa bảng rồi đưa các bài vào hàng đợi; mỗi bài chỉ gửi kèm đúng các trang của nó."
     )
     files = st.file_uploader(
-        f"File đề — PDF hoặc ảnh, chọn nhiều file theo đúng thứ tự trang (tối đa {MAX_DOCUMENT_PAGES} trang)",
+        f"File đề — PDF hoặc ảnh, chọn nhiều file (mỗi file tối đa {MAX_DOCUMENT_PAGES} trang, "
+        f"tổng tối đa {MAX_BATCH_PAGES} trang)",
         type=DOCUMENT_EXTENSIONS, accept_multiple_files=True, key="split_files",
+    )
+    grouping = st.radio(
+        "Cách nhóm file", [GROUP_PER_FILE, GROUP_ONE_SET], key="split_grouping",
+        help="Chọn cách 2 khi một bộ đề được chụp thành nhiều ảnh (mỗi ảnh một trang) "
+             "hoặc một bài trải trên nhiều file.",
     )
     hint = st.text_input(
         "Ghi chú cho AI khi tách (tùy chọn)",
@@ -203,11 +216,23 @@ elif page == PAGE_SPLIT:
         try:
             if not effective_key:
                 raise ValueError("Chưa cấu hình API key.")
-            with st.spinner("Đang chuyển PDF thành ảnh..."):
-                doc_pages = load_document([(f.name, f.getvalue()) for f in files or []])
-            with st.spinner(f"AI đang đọc {len(doc_pages)} trang để tách bài..."):
-                found, split_usage = split_problem_set(doc_pages, effective_key, base_url, model, hint)
-            st.session_state.split = {"pages": doc_pages, "problems": found, "usage": split_usage}
+            uploaded = [(f.name, f.getvalue()) for f in files or []]
+            split_warnings: list[str] = []
+            if grouping == GROUP_PER_FILE:
+                with st.spinner("Đang chuyển PDF thành ảnh..."):
+                    groups = load_files(uploaded)
+                with st.spinner(f"AI đang đọc {len(groups)} file để tách bài..."):
+                    found, doc_pages, split_usage, split_warnings = split_files(
+                        groups, effective_key, base_url, model, hint
+                    )
+            else:
+                with st.spinner("Đang chuyển PDF thành ảnh..."):
+                    doc_pages = load_document(uploaded)
+                with st.spinner(f"AI đang đọc {len(doc_pages)} trang để tách bài..."):
+                    found, split_usage = split_problem_set(doc_pages, effective_key, base_url, model, hint)
+            st.session_state.split = {
+                "pages": doc_pages, "problems": found, "usage": split_usage, "warnings": split_warnings,
+            }
             st.session_state.pop("split_editor", None)
         except (ValueError, GenerationError) as exc:
             st.error(str(exc))
@@ -223,10 +248,14 @@ elif page == PAGE_SPLIT:
             f"Tìm thấy {len(split['problems'])} bài trong {len(doc_pages)} trang · "
             f"token input: {usage.get('prompt_tokens')}, output: {usage.get('completion_tokens')}"
         )
+        for warning in split.get("warnings", []):
+            st.warning(warning)
         with st.expander(f"Xem {len(doc_pages)} trang đã gửi"):
             thumb_cols = st.columns(4)
             for index, img in enumerate(doc_pages):
-                thumb_cols[index % 4].image(img.data, caption=f"Trang {index + 1}", use_container_width=True)
+                thumb_cols[index % 4].image(
+                    img.data, caption=f"Trang {index + 1} · {img.name}", use_container_width=True
+                )
 
         table = pd.DataFrame([
             {
@@ -234,6 +263,7 @@ elif page == PAGE_SPLIT:
                 "Mã bài": p.problem_code,
                 "Nguồn mã": "📄 Trong đề" if p.code_from_document else "🤖 AI đặt",
                 "Tiêu đề": p.title,
+                "File": p.source or "",
                 "Trang": ", ".join(map(str, p.pages)),
                 "TL (ms)": p.time_limit_ms,
                 "ML (MB)": p.memory_limit_mb,
@@ -241,7 +271,8 @@ elif page == PAGE_SPLIT:
             }
             for p in split["problems"]
         ])
-        st.markdown("**Danh sách bài** — sửa trực tiếp trong bảng; *Trang* nhận dạng `1, 2` hoặc `3-5`. "
+        st.markdown("**Danh sách bài** — sửa trực tiếp trong bảng; *Trang* nhận dạng `1, 2` hoặc `3-5` "
+                    "(đánh số liên tục qua mọi file, xem số trang trong phần ảnh ở trên). "
                     "TL/ML để trống sẽ dùng giá trị mặc định bên dưới.")
         edited = st.data_editor(
             table, key="split_editor", num_rows="dynamic", use_container_width=True, hide_index=True,
@@ -249,6 +280,7 @@ elif page == PAGE_SPLIT:
                 "Chọn": st.column_config.CheckboxColumn(default=True, width="small"),
                 "Mã bài": st.column_config.TextColumn(required=True, max_chars=40),
                 "Nguồn mã": st.column_config.TextColumn(disabled=True, width="small"),
+                "File": st.column_config.TextColumn(disabled=True, width="small"),
                 "Trang": st.column_config.TextColumn(required=True, width="small"),
                 "TL (ms)": st.column_config.NumberColumn(min_value=100, max_value=10000, step=100, width="small"),
                 "ML (MB)": st.column_config.NumberColumn(min_value=16, max_value=1024, step=16, width="small"),

@@ -48,7 +48,10 @@ def load_image(data: bytes, name: str = "image") -> ProblemImage:
 
 def validate_images(images: list[ProblemImage]) -> list[ProblemImage]:
     if len(images) > MAX_IMAGES:
-        raise ValueError(f"Chỉ gửi tối đa {MAX_IMAGES} ảnh mỗi truy vấn.")
+        raise ValueError(
+            f"Mỗi bài chỉ gửi tối đa {MAX_IMAGES} trang/ảnh (đang có {len(images)}). "
+            "Đề nhiều bài hãy dùng chế độ 'Nhiều bài cùng lúc'."
+        )
     return images
 
 
@@ -131,3 +134,25 @@ def load_document(files: list[tuple[str, bytes]]) -> list[ProblemImage]:
     if not pages:
         raise ValueError("Hãy tải lên ít nhất một file PDF hoặc ảnh.")
     return pages
+
+
+# Tải nhiều đề cùng lúc: mỗi file tối đa MAX_DOCUMENT_PAGES trang, tổng tối đa MAX_BATCH_PAGES.
+MAX_BATCH_PAGES = 120
+MAX_BATCH_FILES = 30
+
+
+def load_files(files: list[tuple[str, bytes]]) -> list[tuple[str, list[ProblemImage]]]:
+    """Đọc từng file riêng (PDF → các trang, ảnh → 1 trang), giữ nguyên ranh giới giữa các file."""
+    if not files:
+        raise ValueError("Hãy tải lên ít nhất một file PDF hoặc ảnh.")
+    if len(files) > MAX_BATCH_FILES:
+        raise ValueError(f"Chỉ tải tối đa {MAX_BATCH_FILES} file mỗi lần.")
+    groups: list[tuple[str, list[ProblemImage]]] = []
+    total = 0
+    for name, data in files:
+        pages = render_pdf(data, name) if is_pdf(data) else [load_image(data, name)]
+        total += len(pages)
+        if total > MAX_BATCH_PAGES:
+            raise ValueError(f"Tổng số trang/ảnh vượt quá {MAX_BATCH_PAGES}.")
+        groups.append((name, pages))
+    return groups

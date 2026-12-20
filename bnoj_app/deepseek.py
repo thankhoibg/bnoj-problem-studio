@@ -332,3 +332,71 @@ def split_problem_set(
         "prompt_tokens": getattr(usage, "prompt_tokens", None),
         "completion_tokens": getattr(usage, "completion_tokens", None),
     }
+
+
+def _stem_code(name: str, fallback: str) -> str:
+    stem = os.path.splitext(os.path.basename(name))[0]
+    return suggest_problem_code(stem.upper(), fallback)
+
+
+def split_files(
+    groups: list[tuple[str, list[ProblemImage]]],
+    api_key: str,
+    base_url: str,
+    model: str,
+    hint: str = "",
+    max_workers: int = 4,
+) -> tuple[list[DetectedProblem], list[ProblemImage], dict[str, int | None], list[str]]:
+    """Mỗi file là một đề riêng (có thể chứa 1 hoặc nhiều bài): phân tích song song từng file.
+
+    Trả về (các bài với số trang đánh theo danh sách trang gộp, danh sách trang gộp, usage, cảnh báo).
+    File nào phân tích lỗi thì coi cả file là một bài, mã lấy theo tên file.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not groups:
+        raise GenerationError("Chưa có file nào để phân tích.")
+    if not api_key:
+        raise GenerationError("Chưa cấu hình DEEPSEEK_API_KEY.")
+    for _, pages in groups:
+        ensure_vision_model(model, pages)
+
+    def analyze(group: tuple[str, list[ProblemImage]]):
+        try:
+            return split_problem_set(group[1], api_key, base_url, model, hint), None
+        except GenerationError as exc:
+            return None, str(exc)
+
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(groups)))) as pool:
+        results = list(pool.map(analyze, groups))
+
+    all_pages: list[ProblemImage] = []
+    problems: list[DetectedProblem] = []
+    warnings: list[str] = []
+    usage_total = {"prompt_tokens": 0, "completion_tokens": 0}
+    for file_index, ((name, pages), (result, error)) in enumerate(zip(groups, results), start=1):
+        offset = len(all_pages)
+        all_pages.extend(pages)
+        file_code = _stem_code(name, f"BAI{file_index}")
+        if result is None:
+            warnings.append(f"{name}: không phân tích được ({error}); coi cả file là một bài.")
+            found = [DetectedProblem(problem_code=file_code, pages=list(range(1, len(pages) + 1)))]
+        else:
+            found, usage = result
+            for key in usage_total:
+                usage_total[key] += usage.get(key) or 0
+        for local_index, problem in enumerate(found, start=1):
+            if not problem.code_from_document:  # mã do AI đặt: ưu tiên tên file
+                problem.problem_code = file_code if len(found) == 1 else f"{file_code[:36]}_{local_index}"
+            problem.pages = [offset + p for p in problem.pages]
+            problem.source = name
+            problems.append(problem)
+
+    used: set[str] = set()
+    for problem in problems:  # mã có thể trùng giữa các file
+        code, base, suffix = problem.problem_code, problem.problem_code, 2
+        while code.upper() in used:
+            code, suffix = f"{base[:37]}_{suffix}", suffix + 1
+        used.add(code.upper())
+        problem.problem_code = code
+    return problems, all_pages, usage_total, warnings
