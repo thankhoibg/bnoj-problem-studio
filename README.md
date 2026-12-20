@@ -78,6 +78,24 @@ Mỗi lời gọi phân tích gửi tất cả các trang của file (hoặc c�
 
 Khi đưa vào hàng đợi, mỗi bài là một job riêng và chỉ gửi kèm các trang của bài đó. Mã bài vẫn sửa được về sau trong **Lịch sử kết quả** (nút **Đổi mã bài**); tên file test và ZIP dùng mã mới.
 
+## Tạo contest Themis
+
+Trang **Tạo contest Themis** liệt kê các bài đã sinh xong. Tick chọn bài, sửa TL/ML/điểm nếu cần, đặt tên contest và thư mục chứa (mặc định `generated/themis`, đổi bằng biến `BNOJ_THEMIS_DIR`), rồi bấm **Tạo contest**. App ghi ra:
+
+```
+<Tên contest>/
+  Problem/<MÃ>/Settings.cfg            cấu hình bài (XML nén zlib, giống file Themis tạo)
+  Problem/<MÃ>/001/<MÃ>.inp, <MÃ>.out
+  Problem/<MÃ>/002/...
+  Participant/Unverified-Jury/<MÃ>.cpp lời giải của từng bài
+```
+
+- Bài đã kiểm chứng dùng bộ test đã kiểm chứng; bài chưa kiểm chứng được chạy generator của phiên bản mới nhất (theo số test và seed của bài).
+- Điểm mỗi test = điểm của bài / số test. Trình chấm mặc định `C1LinesWordsIgnoreCase.dll` (so từng dòng/từ, không phân biệt hoa thường).
+- Mặc định đọc/ghi file `<MÃ>.INP`/`<MÃ>.OUT` như kỳ thi HSG: lời giải Jury được tự thêm `freopen` (chỉ khi file input tồn tại, nên vẫn chạy được với stdin). Bỏ chọn để dùng stdin/stdout.
+- Bài có nhiều đáp án đúng hoặc output số thực được cảnh báo: cần cấu hình trình chấm riêng trong Themis.
+- Không ghi đè folder contest đã có nội dung. Có nút tải contest dạng ZIP.
+
 ## Kiểm chứng kiểu AutoCode
 
 Cài đặt lại từ mô tả thuật toán của [AutoCode](https://arxiv.org/abs/2510.12803) (ICLR 2026; bài báo không công bố mã nguồn hay prompt), cộng thêm vài bước để xử lý đề đọc từ ảnh. Có hai cách chạy:
@@ -134,6 +152,7 @@ bnoj_app/images.py        Kiểm tra ảnh, render PDF thành ảnh trang
 bnoj_app/prompts.py       Prompt/hợp đồng JSON
 bnoj_app/deepseek.py      Client API và xử lý lỗi
 bnoj_app/artifacts.py     Chạy generator, kiểm tra và đóng ZIP
+bnoj_app/themis.py        Xuất contest Themis (Settings.cfg, test, lời giải Jury)
 bnoj_app/runner.py        Biên dịch/chạy C++ và Python, so output, tách ví dụ trong đề
 bnoj_app/autocode.py      Pipeline kiểm chứng kiểu AutoCode
 bnoj_app/jobs.py          Hàng đợi worker chạy song song
