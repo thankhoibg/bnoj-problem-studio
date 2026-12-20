@@ -6,3 +6,4 @@ __pycache__/
 generated/
 # Dữ liệu lịch sử từ phiên bản sau checkpoint được giữ lại để có thể phục hồi.
 data/
+bench/data/
